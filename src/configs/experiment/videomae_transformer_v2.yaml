@@ -1,0 +1,62 @@
+# @package _global_
+# Stage 2 v2 (real-val) — VideoMAE encoder + 2-layer temporal transformer.
+# First run on `nandou` after the train.py val-leak fix (val_dataset now built
+# from processed_data/val/, so val/acc is the same number evaluate.py reports).
+# Entry point: `python src/train.py experiment=videomae_transformer_v2`
+defaults:
+  - override /model: videomae_transformer
+
+dataset:
+  num_frames: 4
+
+training:
+  batch_size: 32
+  lr: 1.5e-4
+  llrd: 0.75
+  epochs: 120
+  warmup_epochs: 5
+  weight_decay: 0.05
+  label_smoothing: 0.1
+  amp: true
+  amp_dtype: bf16
+  grad_clip: 1.0
+
+  aug_strength: videomae
+  mixup_alpha: 0.2
+  cutmix_alpha: 0.0
+
+  freeze_backbone_epochs: 5
+
+  ema: true
+  ema_decay: 0.999
+  distill_alpha: 0.5
+  distill_temperature: 2.0
+  eval_on_ema: false
+
+  num_workers: 8
+  checkpoint_path: ${hydra:runtime.cwd}/checkpoints/videomae_transformer_v2.pt
+  device: cuda
+  resume: true
+
+wandb:
+  enabled: true
+  run_name: videomae_transformer_v2
+  run_id: videomae_transformer_v2
+  tags: [track1, stage2, videomae, transformer, lpft, distill, real_val]
+  notes: |
+    Stage 2 v2 — same architecture as videomae_transformer (VideoMAE-S/16 + 2L
+    temporal transformer over T'=2 tokens), but first run after the val-leak
+    fix: train.py now builds val_dataset from processed_data/val/ rather than a
+    sub-split of train/. Earlier transformer hit 0.6467 leaky-val but 0.4181
+    real-val (22pp gap → pure overfitting to the in-train sub-split).
+
+    Lever vs v1: mixup_alpha 0.1 → 0.2 (more regularization now that val is honest).
+
+    Sketch:
+      Clip(B,4,3,224,224) ──► VideoMAE encoder (Stage-1 weights)
+                                       │
+                              ──► (B, T'=2, D=384)
+                                       │
+                              Temporal Transformer (2L, 6h) + CLS
+                                       │
+                              Linear ──► logits(B, 33)

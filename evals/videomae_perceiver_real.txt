@@ -1,0 +1,41 @@
+/Data/challenge_sb/src/models/temporal/perceiver.py:152: UserWarning: enable_nested_tensor is True, but self.use_nested_tensor is False because encoder_layer.norm_first was True
+  self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+num_classes: 33
+wandb:
+  enabled: false
+  project: csc43m04ep
+  entity: null
+  mode: online
+  run_name: null
+  run_id: null
+  tags: []
+model:
+  name: cnn_baseline
+  pretrained: true
+  num_classes: ${num_classes}
+dataset:
+  train_dir: ${hydra:runtime.cwd}/processed_data/train
+  val_dir: ${hydra:runtime.cwd}/processed_data/val
+  test_dir: ${hydra:runtime.cwd}/processed_data/test
+  submission_output: ${hydra:runtime.cwd}/processed_data/submission.csv
+  num_frames: 4
+  val_ratio: 0.2
+  seed: 42
+  max_samples: null
+training:
+  batch_size: 8
+  lr: 0.0001
+  epochs: 5
+  num_workers: 2
+  checkpoint_path: checkpoints/videomae_perceiver.pt
+  device: cuda
+  amp: false
+  weight_decay: 0.0
+  warmup_epochs: 0
+  grad_clip: 0.0
+  resume: true
+
+[videomae] loaded encoder from /Data/challenge_sb/checkpoints/videomae_stage1.pt
+Validation samples: 6745
+Top-1 accuracy: 0.4163
+Top-5 accuracy: 0.6833

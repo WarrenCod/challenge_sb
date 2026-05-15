@@ -342,24 +342,27 @@ def main(cfg: DictConfig) -> None:
     device = torch.device(device_str)
 
     train_dir = Path(cfg.dataset.train_dir).resolve()
+    val_dir = Path(cfg.dataset.val_dir).resolve()
+
     all_samples = collect_video_samples(train_dir)
 
     # Keep only class folders whose names match the validation split — train/ contains
     # 23 extra folders under an older numeric scheme that duplicate canonical clips
     # under wrong labels; leaving them in poisons the CE signal.
-    val_dir = Path(cfg.dataset.val_dir).resolve()
     canonical_classes = {p.name for p in val_dir.iterdir() if p.is_dir()}
     all_samples = [s for s in all_samples if s[0].parent.name in canonical_classes]
 
+    # In-training val == src/evaluate.py val: use the dedicated processed_data/val/
+    # directory rather than a sub-split of train/, so val/acc in W&B matches the
+    # real held-out metric (no leakage from train's distribution).
+    train_samples = all_samples
+    val_samples = collect_video_samples(val_dir)
+    val_samples = [s for s in val_samples if s[0].parent.name in canonical_classes]
+
     max_samples = cfg.dataset.get("max_samples")
     if max_samples is not None:
-        all_samples = all_samples[: int(max_samples)]
-
-    train_samples, val_samples = split_train_val(
-        all_samples,
-        val_ratio=float(cfg.dataset.val_ratio),
-        seed=int(cfg.dataset.seed),
-    )
+        train_samples = train_samples[: int(max_samples)]
+        val_samples = val_samples[: int(max_samples)]
 
     # Match normalization to pretrained flag (ImageNet stats when using pretrained weights).
     if cfg.model.name == "modular":
@@ -426,7 +429,7 @@ def main(cfg: DictConfig) -> None:
             sample_list=train_samples,
         )
     val_dataset = VideoFrameDataset(
-        root_dir=train_dir,
+        root_dir=val_dir,
         num_frames=int(cfg.dataset.num_frames),
         transform=eval_transform,
         sample_list=val_samples,
