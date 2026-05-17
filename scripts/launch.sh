@@ -22,9 +22,25 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 EXP="${1:-}"
-ENTRY="${2:-}"
+shift || true   # drop $1 ($EXP) so the rest of $@ is forwardable
+
+# Second positional arg is the (optional) entry type. We only consume it if
+# it actually names an entry; otherwise it's the first Hydra override and we
+# leave it in $@. This lets you call:
+#   bash scripts/launch.sh vjepa2_anticipator training.num_aux_frames=4
+#   bash scripts/launch.sh mae_pretrain pretrain
+ENTRY=""
+case "${1:-}" in
+    pretrain|ibot|train)
+        ENTRY="$1"
+        shift
+        ;;
+esac
+# Whatever remains in $@ is forwarded verbatim as Hydra overrides.
+EXTRA_ARGS="$*"
+
 if [ -z "$EXP" ]; then
-    echo "usage: $0 <experiment_name> [pretrain|ibot|train]" >&2
+    echo "usage: $0 <experiment_name> [pretrain|ibot|train] [hydra overrides...]" >&2
     exit 64
 fi
 
@@ -70,7 +86,7 @@ fi
 # Daemonize via `nohup setsid` so the watchdog survives SSH drop, parent-shell
 # exit, AND tmux-server death (which killed v4 on 2026-05-08). The process
 # becomes a session leader with no controlling terminal.
-nohup setsid bash -c "exec bash scripts/train_robust.sh $PYTHON $SCRIPT experiment=$EXP" \
+nohup setsid bash -c "exec bash scripts/train_robust.sh $PYTHON $SCRIPT experiment=$EXP $EXTRA_ARGS" \
     >> "$LOG" 2>&1 < /dev/null &
 DAEMON_PID=$!
 disown "$DAEMON_PID" 2>/dev/null || true
