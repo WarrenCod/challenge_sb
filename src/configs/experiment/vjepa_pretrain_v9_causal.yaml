@@ -1,0 +1,122 @@
+# @package _global_
+# Stage 1 — V-JEPA v9 (Causal): predict EMA-target features of a FUTURE clip
+# from CONTEXT features of a PAST clip, both sampled from the same video.
+# Entry point: `python src/pretrain_vjepa_causal.py experiment=vjepa_pretrain_v9_causal`
+#
+# Why this is structurally different from v3-v8:
+#   v3-v8 ask the encoder to fill in MASKED PATCHES in the same clip.
+#   v9    asks the encoder to predict the FEATURES OF A LATER CLIP.
+#   The SSL pretext is literally "what happens next?" — same task as the
+#   challenge. Encoder must encode action trajectory, not just appearance.
+#
+# Architecture:
+#   sample 2 disjoint clips from each video:
+#     past   = T frames at stride s, starting at p0
+#     future = T frames at stride s, starting at f0,  f0 >= p0 + T*s + gap
+#   (gap uniformly drawn from [gap_min, gap_max] each call)
+#
+#   ctx_enc(past)   → z_past   (B, 1 + T_tok*N, D)            [gradient]
+#   tgt_enc(future) → z_future (B, 1 + T_tok*N, D)            [EMA, no grad]
+#
+#   predictor: 5 transformer-decoder blocks
+#     each block: SelfAttn(future_queries) → CrossAttn(future ← past) → MLP
+#     queries are mask_token + (space, time) pos embed at every future position
+#   z_pred = predictor(z_past) → (B, T_tok*N, D)
+#
+#   loss = SmoothL1(LN(z_pred), LN(z_future_patches))             [feature]
+#        + 0.2 * MSE(LN_patch(rgb_future), pix_proj(z_pred))       [defensive pixel]
+#        + 0.0 * CE(aux_head(z_past_CLS), label)                   [α off by default]
+#
+# Hyperparameter choices vs v8 (and their rationale):
+#   - tubelet_size=2, num_frames=4 per clip — unchanged hard caps from CLAUDE.md
+#   - batch_size 24 (vs v8's 32) — 2× encoder fwd per step; matched mem footprint
+#   - base_lr 1.0e-3 (effective 9.4e-5 at bs=24) — slightly below v8's 1.25e-4,
+#     since cross-clip prediction is a harder gradient surface in early epochs
+#   - ema_momentum 0.999 → 0.9999 (vs v8's 0.999 → 1.0) — defensive: never fully
+#     freeze, prevents the late-training shortcut that hit v8 at ep 76
+#   - predictor_depth 5, dim 384, heads 6 — same param count as v8's hybrid
+#   - pixel_weight 0.2 (vs v7/v8's 0.5) — lighter anchor; cross-clip task is
+#     harder already, predictor doesn't need pixel hand-holding
+#   - epochs 150, warmup 15 — same compute budget as v8
+#   - gap_min=1, gap_max=8 — start with short-horizon prediction. Can widen
+#     later via curriculum (gap_max=16 from ep 60+)
+#
+# Wall-clock estimate: 2× encoder fwd per step + slightly bigger predictor I/O.
+# Expect ~11 min/epoch on the same hardware (vs v8's 9.3) → ~28h for 150 ep.
+#
+# Pass criterion (probe gate via evaluate.py on encoder_state_dict):
+#   ep 30 >= 0.18 real val | ep 80 >= 0.28 | ep 150 >= 0.35
+# If a gate misses badly, kill and revert to v7 baseline.
+#
+# Stage-2 reuse: stage 2 head (exp11) loads checkpoints/vjepa_stage1_v9.pt
+# via ViTMAEEncoder using the standard `encoder_state_dict` key layout.
+
+vjepa:
+  variant: vit_s_16
+  image_size: 224
+  patch_size: 16
+  num_frames: 4
+  tubelet_size: 2
+  # Predictor: transformer-decoder (self-attn on queries + cross-attn to past + MLP).
+  predictor_dim: 384
+  predictor_depth: 5
+  predictor_heads: 6
+  # Cross-clip sampling: how far apart past and future windows can be.
+  gap_min: 1
+  gap_max: 8
+  # Loss weights.
+  pixel_weight: 0.2
+  aux_weight: 0.0           # set to 0.2 to enable α supervised side-objective on past-CLS
+  # Aug: mild (RRC + clip-consistent ColorJitter, no flip — SSv2 direction-sensitive).
+  # Same aug is applied to all 2T frames of (past || future) so the spatial crop matches.
+  aug: mild
+  # Compat fields read by make_resume_hash + Hydra (kept for resume-stability across runs).
+  mask_ratio: 0.0           # unused — no masking in causal V-JEPA
+  n_masks: 0
+  mask_sampler: none
+  loss_type: causal_smoothl1
+  predictor_type: causal_decoder
+
+training:
+  batch_size: 24
+  base_lr: 1.0e-3            # effective = base_lr * batch / 256 = 9.4e-5
+  final_lr: 1.0e-6
+  weight_decay: 0.04
+  warmup_epochs: 15
+  epochs: 150
+  amp: true
+  num_workers: 8
+  grad_clip: 3.0
+  ema_momentum_start: 0.999
+  ema_momentum_end: 0.9999
+  loss_beta: 2.0
+  checkpoint_path: ${hydra:runtime.cwd}/checkpoints/vjepa_stage1_v9.pt
+  device: cuda
+  max_nonfinite_streak: 50
+  early_stop_patience: 30
+  early_stop_min_delta: 1.0e-4
+  early_stop_min_epochs: 60
+
+wandb:
+  enabled: true
+  run_name: vjepa_stage1_v9_causal
+  tags: [track1, stage1, vjepa, v9, causal, decoder-predictor, tubelet2, no-mask]
+  notes: |
+    V-JEPA v9 (Causal): predict future-clip features from past-clip features.
+    SSL pretext mirrors the downstream task ("what happens next?"). No mask
+    sampler; cross-clip target makes patch-copy shortcut impossible.
+
+      sample 2 disjoint clips per video:
+        past   = T frames @ stride s,  start = p0
+        future = T frames @ stride s,  start = f0  (f0 >= p0 + T*s + gap)
+
+      ctx_enc(past)   → z_past    [gradient]
+      tgt_enc(future) → z_future  [EMA, no grad]
+      predictor: 5 decoder blocks: SelfAttn(q) → CrossAttn(q←kv=past) → MLP
+      queries = mask_token + pos_embed at every future (t, h, w)
+      z_pred  = predictor(z_past) → (B, T_tok*N, D)
+
+      loss = SmoothL1(LN(z_pred), LN(z_future)) + 0.2 * MSE(LN_patch(rgb_future), pix_proj(z_pred))
+           + aux_weight * CE(aux_head(z_past_CLS), label)   [α; off by default]
+
+    Target: probe >= 0.30 (v7 was 0.21). 150 ep, ~28h.

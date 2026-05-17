@@ -76,6 +76,63 @@ uv run python src/create_submission.py training.checkpoint_path=checkpoints/exp1
 
 **Target metrics:** Stage 1 probe ≥ 0.30 (v7 was 0.21). Stage 2 real val ≥ 0.40 (vs exp10's 0.36); stretch ≥ 0.45.
 
+## Active architecture (parallel): V-JEPA v9 Causal (Track 1)
+
+Structurally different from v3–v8: **predict EMA-target features of a FUTURE clip from CONTEXT features of a PAST clip**, both sampled from the same video. No mask sampler; the SSL pretext is literally "what happens next?", the same question as the challenge. Encoder must encode action trajectory, not just spatial appearance.
+
+```
+sample 2 disjoint clips per video:
+  past   = T frames @ stride s,  start = p0
+  future = T frames @ stride s,  start = f0   (f0 >= p0 + T*s + gap)
+
+ctx_enc(past)   → z_past    (B, 1+T_tok*N, D)   [gradient]
+tgt_enc(future) → z_future  (B, 1+T_tok*N, D)   [EMA, no grad]
+
+predictor: 5 transformer-decoder blocks
+  each block: SelfAttn(future queries) → CrossAttn(future ← past) → MLP
+  queries = mask_token + (space, time) pos-embed at every future (t, h, w)
+z_pred = predictor(z_past) → (B, T_tok*N, D)
+
+loss = SmoothL1(LN(z_pred), LN(z_future_patches))
+     + 0.2 * MSE(LN_patch(rgb_future), pix_proj(z_pred))             [defensive pixel anchor]
+     + aux_weight * CE(aux_head(z_past_CLS), label)                   [α option, off by default]
+```
+
+### Why this is different
+- Cross-clip target makes the patch-copy shortcut impossible (target patches are *not* the input patches at a different time — they've moved, deformed, the camera shifted).
+- Decoder-style predictor (self-attn within future queries, cross-attn to past) preserves the causal direction — past never depends on future.
+- α head (`aux_weight: 0.2`) plugs in a Track-1-legal supervised side-objective on the past CLS token (~13k extra params, our labels, no foreign weights).
+
+### Quickstart for v9
+
+```bash
+# --- 0. Smoke test ---
+uv run python src/pretrain_vjepa_causal.py experiment=vjepa_pretrain_v9_causal \
+  dataset.max_samples=64 training.epochs=1 training.batch_size=4 training.device=cpu wandb.enabled=false
+
+# --- 1. Stage 1: Causal V-JEPA pretrain (~28h on a single A100) -----------
+tmux new -s vjepa_v9 "uv run python src/pretrain_vjepa_causal.py experiment=vjepa_pretrain_v9_causal 2>&1 | tee vjepa_v9.log"
+
+# Optional: enable α aux head with weight 0.2
+#   uv run python src/pretrain_vjepa_causal.py experiment=vjepa_pretrain_v9_causal vjepa.aux_weight=0.2
+
+# --- 2. Probe gate ---------------------------------------------------------
+#   ep 30 ≥ 0.18 real val | ep 80 ≥ 0.28 | ep 150 ≥ 0.35
+uv run python src/evaluate.py training.checkpoint_path=checkpoints/vjepa_stage1_v9.pt
+
+# --- 3. Stage 2: same exp11 head, just point to v9 ------------------------
+tmux new -s exp11_v9 "uv run python src/train.py experiment=exp11_vjepa_v8_spacetime model.stage1_ckpt=checkpoints/vjepa_stage1_v9.pt 2>&1 | tee exp11_v9.log"
+```
+
+**Target metrics for v9:** Stage 1 probe ≥ 0.30. Stage 2 real val ≥ 0.40, stretch ≥ 0.45.
+
+### Files added for v9
+
+- [src/dataset/vjepa_causal_dataset.py](src/dataset/vjepa_causal_dataset.py) — 2-clip sampler (past, future, label), shared aug across all 2T frames.
+- [src/models/vjepa_causal.py](src/models/vjepa_causal.py) — `CausalVJEPA` wrapper + `CausalPredictor` (decoder-style) + optional `aux_head`.
+- [src/pretrain_vjepa_causal.py](src/pretrain_vjepa_causal.py) — training entrypoint; same resume / wandb / EMA mechanics as `pretrain_vjepa.py`.
+- [src/configs/experiment/vjepa_pretrain_v9_causal.yaml](src/configs/experiment/vjepa_pretrain_v9_causal.yaml) — hyperparameters with full rationale.
+
 ### Low-risk follow-on tweaks (in priority order)
 
 Once v8 lands and is interpretable, the following are safe single-knob ablations:
