@@ -23,12 +23,49 @@ from typing import Any, Dict, List, Tuple
 
 import hydra
 import torch
+import torchvision.transforms as T
 from omegaconf import DictConfig, OmegaConf
+from PIL import Image
 from torch.utils.data import DataLoader
 
 from dataset.video_dataset import VideoFrameDataset
 from train import build_model
 from utils import build_transforms, set_seed
+
+
+def _build_crop_transform(image_size: int, use_imagenet_norm: bool, position: str) -> T.Compose:
+    """Aspect-preserving resize + L/C/R square crop.
+
+    ``position`` in ``{"left", "center", "right"}``. Used for 3-crop spatial TTA.
+    No horizontal flips: SSv2 labels are direction-sensitive (CLAUDE.md).
+    """
+    if use_imagenet_norm:
+        normalize = T.Normalize(
+            mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
+        )
+    else:
+        normalize = T.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5])
+
+    def _crop(img: Image.Image) -> Image.Image:
+        w, h = img.size
+        # Resize so the SHORTER side equals image_size (preserves aspect ratio).
+        if w >= h:
+            new_h, new_w = image_size, int(round(w * image_size / h))
+        else:
+            new_h, new_w = int(round(h * image_size / w)), image_size
+        img = img.resize((new_w, new_h), Image.BILINEAR)
+        # Square crop at the requested position along the LONGER axis.
+        if new_w >= new_h:
+            extra = new_w - image_size
+            x = {"left": 0, "center": extra // 2, "right": extra}[position]
+            y = 0
+        else:
+            extra = new_h - image_size
+            x = 0
+            y = {"left": 0, "center": extra // 2, "right": extra}[position]
+        return img.crop((x, y, x + image_size, y + image_size))
+
+    return T.Compose([T.Lambda(_crop), T.ToTensor(), normalize])
 
 
 def load_manifest_video_names(manifest_path: Path) -> List[str]:
@@ -172,9 +209,22 @@ def main(cfg: DictConfig) -> None:
     pretrained = bool(ckpt.get("pretrained", cfg.model.pretrained))
     saved_cfg = ckpt.get("config") or {}
     image_size = int(saved_cfg.get("model", {}).get("image_size", 224))
-    eval_transform = build_transforms(
-        is_training=False, use_imagenet_norm=pretrained, image_size=image_size,
-    )
+
+    # 3-crop spatial TTA (L/C/R) when dataset.tta is true. No flips: SSv2 labels
+    # are direction-sensitive (CLAUDE.md). Multiplies with temporal tta_offsets.
+    tta_enabled = bool(cfg.dataset.get("tta", False))
+    if tta_enabled:
+        crop_positions = ["left", "center", "right"]
+        spatial_transforms = [
+            _build_crop_transform(image_size, pretrained, pos) for pos in crop_positions
+        ]
+    else:
+        crop_positions = ["stretch"]
+        spatial_transforms = [
+            build_transforms(
+                is_training=False, use_imagenet_norm=pretrained, image_size=image_size,
+            )
+        ]
 
     test_root = Path(cfg.dataset.test_dir).resolve()
     output_path = Path(cfg.dataset.submission_output).resolve()
@@ -211,37 +261,46 @@ def main(cfg: DictConfig) -> None:
     print(f"TTA temporal offsets: {tta_offsets}", flush=True)
 
     batch_size = int(cfg.training.batch_size)
+    n_views = len(tta_offsets) * len(spatial_transforms)
+    print(
+        f"TTA: {n_views} view(s) = {len(tta_offsets)} temporal offset(s) "
+        f"x {len(spatial_transforms)} spatial crop(s) ({crop_positions})",
+        flush=True,
+    )
     accumulated: torch.Tensor | None = None
-    for i, off in enumerate(tta_offsets):
-        dataset = VideoFrameDataset(
-            root_dir=test_root,
-            num_frames=num_frames,
-            transform=eval_transform,
-            sample_list=sample_list,
-            frame_offset=off,
-        )
-        loader = DataLoader(
-            dataset,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=int(cfg.training.num_workers),
-            pin_memory=(device.type == "cuda"),
-        )
-        print(
-            f"[TTA {i + 1}/{len(tta_offsets)}, offset={off:+.2f}] "
-            f"{len(dataset)} clips, batch_size={batch_size}, {len(loader)} batches",
-            flush=True,
-        )
-        probs = run_inference(
-            model,
-            loader,
-            device,
-            total_videos=len(dataset),
-            tag=f"[off={off:+.2f}] ",
-        )
-        accumulated = probs if accumulated is None else accumulated + probs
+    view_idx = 0
+    for off in tta_offsets:
+        for pos, spatial_t in zip(crop_positions, spatial_transforms):
+            view_idx += 1
+            dataset = VideoFrameDataset(
+                root_dir=test_root,
+                num_frames=num_frames,
+                transform=spatial_t,
+                sample_list=sample_list,
+                frame_offset=off,
+            )
+            loader = DataLoader(
+                dataset,
+                batch_size=batch_size,
+                shuffle=False,
+                num_workers=int(cfg.training.num_workers),
+                pin_memory=(device.type == "cuda"),
+            )
+            print(
+                f"[TTA {view_idx}/{n_views}, offset={off:+.2f}, crop={pos}] "
+                f"{len(dataset)} clips, batch_size={batch_size}, {len(loader)} batches",
+                flush=True,
+            )
+            probs = run_inference(
+                model,
+                loader,
+                device,
+                total_videos=len(dataset),
+                tag=f"[off={off:+.2f},{pos}] ",
+            )
+            accumulated = probs if accumulated is None else accumulated + probs
     assert accumulated is not None
-    accumulated /= float(len(tta_offsets))
+    accumulated /= float(n_views)
     predictions = accumulated.argmax(dim=1).tolist()
     print("Inference finished.", flush=True)
 

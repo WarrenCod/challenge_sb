@@ -1,0 +1,21 @@
+# @package _global_
+# V-JEPA 2 ViT-L/16 + MotionEncoder + Anticipator (K=32 future-state tokens)
+# + class-conditional attentive probe (33 class queries + 16 global queries)
+# + dual head (cosine-vs-prototypes + Linear over global mean).
+#
+# Cold-init modules (motion, anticipator) receive detached backbone outputs;
+# backbone fine-tunes only through the probe's t0/t1 keys.
+model:
+  name: vjepa2_anticipator
+  num_classes: ${num_classes}
+  hf_id: facebook/vjepa2-vitl-fpc64-256
+  pretrained: true
+  image_size: 256
+  patch_size: 16
+  drop_path: 0.3          # bumped from 0.2 (probe baseline) — heavier regularisation
+  head_dropout: 0.1
+  probe_n_blocks: 2
+  probe_n_heads: 16       # d=1024 / 16 = d_head=64
+  probe_mlp_ratio: 4
+  n_global_queries: 16
+  n_future_tokens: 32
