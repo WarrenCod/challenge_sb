@@ -1,0 +1,19 @@
+# @package _global_
+# V-JEPA 2 ViT-L/16 + analytic temporal extrapolation + compact bottleneck + AttnProbe.
+# Probe context: t0(256) + t1(256) + t2_hat.detach()(256) + bottleneck(K=8) = 776 tokens.
+# Backbone gradient paths: only t0, t1 — identical to vjepa2_l_256_probe.
+model:
+  name: vjepa2_forecast
+  num_classes: ${num_classes}
+  hf_id: facebook/vjepa2-vitl-fpc64-256
+  pretrained: true
+  image_size: 256
+  patch_size: 16
+  drop_path: 0.2
+  head_dropout: 0.1
+  probe_n_blocks: 2
+  probe_n_queries: 16
+  probe_n_heads: 16
+  probe_mlp_ratio: 4
+  bottleneck_n_tokens: 8
+  bottleneck_n_heads: 8

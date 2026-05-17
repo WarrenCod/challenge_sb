@@ -34,6 +34,7 @@ from models.cnn_lstm import CNNLSTM
 from models.modular import build_modular_model
 from models.videomae import VideoMAEClassifier
 from models.vjepa2 import VJepa2Classifier
+from models.vjepa2_forecast import VJepa2ForecastClassifier
 from models.vjepa2_probe import VJepa2ProbeClassifier
 from utils import (
     ModelEMA,
@@ -102,6 +103,23 @@ def build_model(cfg: DictConfig) -> nn.Module:
             probe_n_queries=int(cfg.model.get("probe_n_queries", 16)),
             probe_n_heads=int(cfg.model.get("probe_n_heads", 16)),
             probe_mlp_ratio=int(cfg.model.get("probe_mlp_ratio", 4)),
+        )
+    if name == "vjepa2_forecast":
+        return VJepa2ForecastClassifier(
+            num_classes=num_classes,
+            hf_id=str(cfg.model.get("hf_id", "facebook/vjepa2-vitl-fpc64-256")),
+            pretrained=bool(cfg.model.pretrained),
+            num_frames=int(cfg.dataset.num_frames),
+            image_size=int(cfg.model.get("image_size", 256)),
+            patch_size=int(cfg.model.get("patch_size", 16)),
+            drop_path=float(cfg.model.get("drop_path", 0.2)),
+            head_dropout=float(cfg.model.get("head_dropout", 0.1)),
+            probe_n_blocks=int(cfg.model.get("probe_n_blocks", 2)),
+            probe_n_queries=int(cfg.model.get("probe_n_queries", 16)),
+            probe_n_heads=int(cfg.model.get("probe_n_heads", 16)),
+            probe_mlp_ratio=int(cfg.model.get("probe_mlp_ratio", 4)),
+            bottleneck_n_tokens=int(cfg.model.get("bottleneck_n_tokens", 8)),
+            bottleneck_n_heads=int(cfg.model.get("bottleneck_n_heads", 8)),
         )
     if name == "cmt":
         return CMT(

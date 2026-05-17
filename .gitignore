@@ -210,5 +210,6 @@ data/
 outputs/
 *.pt
 processed_data/
+processed_data
 wandb/
 logs/

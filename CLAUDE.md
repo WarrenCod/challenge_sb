@@ -41,8 +41,10 @@ python src/train.py experiment=baseline_from_scratch dataset.max_samples=64 trai
 # scripts/train_robust.sh (auto-restart on crash, resumes from <ckpt>_last.pt)
 # and daemonizes via `nohup setsid` so it survives SSH drop AND tmux-server
 # death (a bare-tmux launch killed the v4 resume on 2026-05-08).
-bash scripts/launch.sh baseline_pretrained          # train.py
-bash scripts/launch.sh exp3_ibot_transformer ibot   # pretrain_ibot.py
+# IMPORTANT: always pass PYTHON explicitly — the project venv (.venv/bin/python) is
+# owned by stanislas.mischler and not executable by yassine. Use system Anaconda instead.
+PYTHON=/usr/local/Anaconda3-2025.06/bin/python3 bash scripts/launch.sh baseline_pretrained
+PYTHON=/usr/local/Anaconda3-2025.06/bin/python3 bash scripts/launch.sh exp3_ibot_transformer ibot
 # Follow output:  tail -f logs/<experiment>.log
 # Watchdog PID:   cat logs/<experiment>.pid
 # Halt cleanly:   touch /Data/challenge_sb/STOP   # blocks the next retry

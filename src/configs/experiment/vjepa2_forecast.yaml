@@ -1,0 +1,43 @@
+# @package _global_
+# Track-2: V-JEPA 2 + TemporalExtrapolator + AttnProbe.
+#
+# Adds a learned temporal forecast on top of vjepa2_l_256_probe:
+#   delta = t1 - t0  (explicit motion)
+#   t2_hat, t3_hat   (autoregressive one-step predictor, spatial self-attn)
+# Probe attends over [t0, t1, delta, t2_hat, t3_hat] = 1280 tokens.
+#
+# Hyperparam deltas vs vjepa2_l_256_probe.yaml:
+#   - head_lr_mult 5.0 -> 8.0: extrapolator is cold-init and needs faster lr
+#     than the probe while staying stable; 8x separates it from the backbone
+#     without the collapse risk of 10x.
+#   - checkpoint_path -> best_vjepa2_forecast.pt: must not collide.
+defaults:
+  - override /model: vjepa2_forecast
+
+dataset:
+  num_frames: 4
+
+training:
+  optimizer: adamw
+  batch_size: 8
+  num_workers: 8
+  lr: 3e-4
+  llrd: 0.85
+  head_lr_mult: 5.0
+  epochs: 60
+  weight_decay: 0.05
+  warmup_epochs: 5
+  grad_clip: 1.0
+  amp: true
+  mixup_alpha: 0.2
+  label_smoothing: 0.1
+  strong_clip_aug: true
+  ema_decay: 0.9995
+  checkpoint_path: ${hydra:runtime.cwd}/best_vjepa2_forecast.pt
+  device: cuda
+
+wandb:
+  enabled: true
+  project: csc43m04ep
+  run_name: vjepa2-forecast-v2
+  tags: [track2, pretrained, vjepa2, vit_l16, ssl, analytic_extrap, bottleneck, attn_probe]
