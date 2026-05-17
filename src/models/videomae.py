@@ -18,11 +18,12 @@ for Self-Supervised Video Pre-Training*.
 from __future__ import annotations
 
 import math
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
 from timm.models.vision_transformer import Block
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 
 def _sincos_1d(d: int, length: int) -> torch.Tensor:
@@ -171,6 +172,9 @@ class VideoMAEModel(nn.Module):
         decoder_num_heads: int = 6,
         mask_ratio: float = 0.90,
         norm_pix_loss: bool = True,
+        drop_path: float = 0.0,
+        grad_checkpointing: bool = False,
+        decoder_mask_ratio: float = 0.0,
     ) -> None:
         super().__init__()
         self.mask_ratio = mask_ratio
@@ -180,6 +184,10 @@ class VideoMAEModel(nn.Module):
         self.tubelet_time = tubelet_time
         self.tubelet_size = tubelet_size
         self.in_chans = in_chans
+        self.grad_checkpointing = bool(grad_checkpointing)
+        # VideoMAE v2 (Wang 2023): drop a fraction of *masked* decoder queries
+        # during training. Visible positions are always kept.
+        self.decoder_mask_ratio = float(decoder_mask_ratio)
 
         # Encoder.
         self.patch_embed = TubeletEmbed(
@@ -201,8 +209,13 @@ class VideoMAEModel(nn.Module):
             _sincos_3d(embed_dim, self.t_grid, self.hw_grid),
             persistent=False,
         )
+        # Linear stochastic-depth schedule 0 → drop_path across the encoder.
+        dpr = [float(x) for x in torch.linspace(0.0, float(drop_path), depth).tolist()]
         self.blocks = nn.ModuleList(
-            [Block(embed_dim, num_heads, mlp_ratio, qkv_bias=True) for _ in range(depth)]
+            [
+                Block(embed_dim, num_heads, mlp_ratio, qkv_bias=True, drop_path=dpr[i])
+                for i in range(depth)
+            ]
         )
         self.norm = nn.LayerNorm(embed_dim)
 
@@ -281,13 +294,41 @@ class VideoMAEModel(nn.Module):
         D = x.size(-1)
         x_kept = torch.gather(x, dim=1, index=ids_keep.unsqueeze(-1).expand(-1, -1, D))
 
+        use_ckpt = self.grad_checkpointing and self.training
         for blk in self.blocks:
-            x_kept = blk(x_kept)
+            if use_ckpt:
+                x_kept = _grad_checkpoint(blk, x_kept, use_reentrant=False)
+            else:
+                x_kept = blk(x_kept)
         x_kept = self.norm(x_kept)
         return x_kept, mask, ids_keep
 
-    def forward_decoder(self, x_kept: torch.Tensor, ids_keep: torch.Tensor) -> torch.Tensor:
-        """Returns predictions over all N tokens: (B, N, t*p*p*C)."""
+    def forward_features(self, video: torch.Tensor) -> torch.Tensor:
+        """Un-masked encoder pass for probing. (B, T, C, H, W) -> (B, N, D)."""
+        x = self.patch_embed(video)
+        x = x + self.pos_embed
+        for blk in self.blocks:
+            x = blk(x)
+        return self.norm(x)
+
+    def forward_decoder(
+        self,
+        x_kept: torch.Tensor,
+        ids_keep: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Decoder forward with optional VideoMAE-v2 dual masking.
+
+        Returns ``(pred, loss_mask, ids_dec)``:
+          * ``pred``      — predictions at the kept decoder positions, shape
+                            ``(B, n_dec, t*p*p*C)``.
+          * ``loss_mask`` — 1 at positions that count toward the loss (i.e. were
+                            *originally* masked AND survived the decoder mask);
+                            shape ``(B, n_dec)``.
+          * ``ids_dec``   — original-grid indices of the kept decoder positions,
+                            shape ``(B, n_dec)`` — or ``None`` when no dual mask
+                            is applied (then ``pred`` covers all N positions).
+        """
         B = x_kept.size(0)
         N = self.num_tokens
         D = self.decoder_embed.out_features
@@ -304,30 +345,50 @@ class VideoMAEModel(nn.Module):
         )
         full = full + self.decoder_pos_embed.to(x.dtype)  # 3-D pos-embed at decoder side
 
+        ids_dec: Optional[torch.Tensor] = None
+        loss_mask = mask
+        if self.decoder_mask_ratio > 0.0 and self.training:
+            # Subsample masked positions; visible positions are always kept.
+            # Trick: assign visible tokens a "score" > 1 so they always win the top-k.
+            n_visible = int((1.0 - mask[0]).sum().item())
+            n_masked = N - n_visible
+            n_masked_keep = max(1, int(round(n_masked * (1.0 - self.decoder_mask_ratio))))
+            n_dec = n_visible + n_masked_keep
+            score = torch.rand(B, N, device=full.device) + (1.0 - mask) * 2.0
+            ids_dec = score.topk(n_dec, dim=1).indices             # (B, n_dec)
+            full = torch.gather(full, dim=1, index=ids_dec.unsqueeze(-1).expand(-1, -1, D))
+            loss_mask = torch.gather(mask, dim=1, index=ids_dec)   # (B, n_dec)
+
         for blk in self.decoder_blocks:
             full = blk(full)
         full = self.decoder_norm(full)
-        return self.decoder_pred(full)                   # (B, N, t*p*p*C)
+        pred = self.decoder_pred(full)
+        return pred, loss_mask, ids_dec
 
     def forward_loss(
         self,
         video: torch.Tensor,
         pred: torch.Tensor,
-        mask: torch.Tensor,
+        loss_mask: torch.Tensor,
+        ids_dec: Optional[torch.Tensor],
     ) -> torch.Tensor:
         target = self.patchify(video)                    # (B, N, t*p*p*C)
         if self.norm_pix_loss:
             mu = target.mean(dim=-1, keepdim=True)
             var = target.var(dim=-1, keepdim=True, unbiased=False)
             target = (target - mu) / (var + 1e-6).sqrt()
+        if ids_dec is not None:
+            target = torch.gather(
+                target, dim=1, index=ids_dec.unsqueeze(-1).expand(-1, -1, target.size(-1))
+            )
         loss = (pred - target) ** 2
-        loss = loss.mean(dim=-1)                         # (B, N)
-        return (loss * mask).sum() / mask.sum().clamp(min=1.0)
+        loss = loss.mean(dim=-1)                         # (B, n_dec) or (B, N)
+        return (loss * loss_mask).sum() / loss_mask.sum().clamp(min=1.0)
 
     def forward(self, video: torch.Tensor):
         latent, mask, ids_keep = self.forward_encoder(video)
-        pred = self.forward_decoder(latent, ids_keep)
-        loss = self.forward_loss(video, pred, mask)
+        pred, loss_mask, ids_dec = self.forward_decoder(latent, ids_keep, mask)
+        loss = self.forward_loss(video, pred, loss_mask, ids_dec)
         return loss, pred, mask
 
     # ---- checkpoint helpers --------------------------------------------------------

@@ -55,11 +55,13 @@ from utils import (
 
 
 class _ClipConsistentTransform:
-    """RandomResizedCrop + ColorJitter, with all random params shared across
-    the clip's frames. Then per-frame ToTensor + Normalize.
+    """RandomResizedCrop + ColorJitter (+ optional grayscale / Gaussian blur /
+    solarize), with all random params shared across the clip's frames. Then
+    per-frame ToTensor + Normalize.
 
-    No flips (SSv2 labels are direction-sensitive). No RandAugment / RandomErasing
-    — VideoMAE relies on masking, not heavy photometric aug.
+    No flips, no rotations (SSv2 labels are direction-sensitive). All photometric
+    parameters are sampled once per clip and applied to every frame — per-frame
+    jitter would mimic temporal aliasing.
     """
 
     def __init__(
@@ -70,6 +72,13 @@ class _ClipConsistentTransform:
         brightness: float = 0.4,
         contrast: float = 0.4,
         saturation: float = 0.4,
+        hue: float = 0.0,
+        grayscale_p: float = 0.0,
+        blur_p: float = 0.0,
+        blur_sigma=(0.1, 2.0),
+        blur_kernel: int = 23,
+        solarize_p: float = 0.0,
+        solarize_threshold: float = 0.5,
     ) -> None:
         from torchvision.transforms import ColorJitter, RandomResizedCrop
 
@@ -79,6 +88,13 @@ class _ClipConsistentTransform:
         self.brightness = brightness
         self.contrast = contrast
         self.saturation = saturation
+        self.hue = hue
+        self.grayscale_p = grayscale_p
+        self.blur_p = blur_p
+        self.blur_sigma = blur_sigma
+        self.blur_kernel = blur_kernel if blur_kernel % 2 == 1 else blur_kernel + 1
+        self.solarize_p = solarize_p
+        self.solarize_threshold = solarize_threshold
         self._RRC = RandomResizedCrop
         self._CJ = ColorJitter
         self._mean = [0.5, 0.5, 0.5]
@@ -93,7 +109,8 @@ class _ClipConsistentTransform:
         b_range = (max(0.0, 1 - self.brightness), 1 + self.brightness) if self.brightness > 0 else None
         c_range = (max(0.0, 1 - self.contrast), 1 + self.contrast) if self.contrast > 0 else None
         s_range = (max(0.0, 1 - self.saturation), 1 + self.saturation) if self.saturation > 0 else None
-        fn_idx, b, c, s, _ = self._CJ.get_params(b_range, c_range, s_range, None)
+        h_range = (-self.hue, self.hue) if self.hue > 0 else None
+        fn_idx, b, c, s, hv = self._CJ.get_params(b_range, c_range, s_range, h_range)
         jittered = []
         for img in frames:
             for fid in fn_idx:
@@ -103,9 +120,27 @@ class _ClipConsistentTransform:
                     img = TF.adjust_contrast(img, c)
                 elif fid == 2 and s is not None:
                     img = TF.adjust_saturation(img, s)
+                elif fid == 3 and hv is not None:
+                    img = TF.adjust_hue(img, hv)
             jittered.append(img)
 
-        tensors = [TF.normalize(TF.to_tensor(img), mean=self._mean, std=self._std) for img in jittered]
+        # Clip-level grayscale.
+        if self.grayscale_p > 0 and random.random() < self.grayscale_p:
+            jittered = [TF.rgb_to_grayscale(img, num_output_channels=3) for img in jittered]
+
+        # Clip-level Gaussian blur (same sigma across all frames).
+        if self.blur_p > 0 and random.random() < self.blur_p:
+            sigma = random.uniform(self.blur_sigma[0], self.blur_sigma[1])
+            jittered = [TF.gaussian_blur(img, kernel_size=[self.blur_kernel, self.blur_kernel],
+                                         sigma=[sigma, sigma]) for img in jittered]
+
+        tensors = [TF.to_tensor(img) for img in jittered]
+
+        # Clip-level solarize (after ToTensor so the threshold is in [0,1]).
+        if self.solarize_p > 0 and random.random() < self.solarize_p:
+            tensors = [TF.solarize(t, threshold=self.solarize_threshold) for t in tensors]
+
+        tensors = [TF.normalize(t, mean=self._mean, std=self._std) for t in tensors]
         return torch.stack(tensors, dim=0)
 
 
@@ -134,6 +169,93 @@ def make_lr_lambda(total_steps: int, warmup_steps: int):
         return 0.5 * (1.0 + math.cos(math.pi * min(progress, 1.0)))
 
     return _fn
+
+
+@torch.no_grad()
+def _inline_probe(
+    model: nn.Module,
+    cfg: DictConfig,
+    device: torch.device,
+    n_clips: int = 5000,
+    batch_size: int = 32,
+    num_workers: int = 2,
+) -> float:
+    """5-NN cosine probe over a fixed train subset; returns top-1 accuracy.
+
+    Deterministic: subset list is sampled once and cached to disk so probes at
+    different epochs see the same clips. Runs unmasked encoder forward (eval),
+    mean-pools all (T'·H'·W') tokens, splits 80/20 bank/query, votes 5-NN.
+    """
+    import torch.nn.functional as F
+
+    from dataset.video_dataset import VideoFrameDataset, collect_video_samples
+    from utils import build_transforms
+
+    train_root = Path(cfg.dataset.train_dir).resolve()
+    cache_path = Path(cfg.training.checkpoint_path).resolve().parent / "probe_subset.pt"
+    if cache_path.exists():
+        payload = torch.load(cache_path, weights_only=False)
+        samples = [(Path(p), int(c)) for p, c in payload["samples"]]
+    else:
+        all_samples = collect_video_samples(train_root)
+        rng = random.Random(int(cfg.dataset.seed))
+        rng.shuffle(all_samples)
+        samples = all_samples[:n_clips]
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"samples": [(str(p), int(c)) for p, c in samples]}, cache_path)
+
+    tf = build_transforms(
+        image_size=int(cfg.videomae.image_size),
+        is_training=False,
+        use_imagenet_norm=False,
+    )
+    ds = VideoFrameDataset(
+        root_dir=str(train_root),
+        num_frames=int(cfg.videomae.num_frames),
+        transform=tf,
+        sample_list=samples,
+    )
+    loader = DataLoader(
+        ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+        drop_last=False,
+    )
+
+    inner = model.module if hasattr(model, "module") else model
+    was_training = inner.training
+    inner.eval()
+    feats, labels = [], []
+    amp_ok = device.type == "cuda"
+    for clips, ys in loader:
+        clips = clips.to(device, non_blocking=True)
+        if amp_ok:
+            with autocast(device_type=device.type, dtype=torch.bfloat16):
+                tokens = inner.forward_features(clips)
+        else:
+            tokens = inner.forward_features(clips)
+        feat = tokens.float().mean(dim=1)
+        feats.append(feat.detach().cpu())
+        labels.append(ys)
+    if was_training:
+        inner.train()
+
+    X = torch.cat(feats, dim=0)
+    y = torch.cat(labels, dim=0)
+    n_bank = int(0.8 * X.size(0))
+    Xb, yb = X[:n_bank], y[:n_bank]
+    Xq, yq = X[n_bank:], y[n_bank:]
+    if Xq.size(0) == 0:
+        raise RuntimeError("probe: empty query split")
+    Xn = F.normalize(Xb, dim=1)
+    Qn = F.normalize(Xq, dim=1)
+    sim = Qn @ Xn.t()
+    top5_idx = sim.topk(5, dim=1).indices
+    votes = yb[top5_idx]
+    pred, _ = torch.mode(votes, dim=1)
+    return float((pred == yq).float().mean().item())
 
 
 @hydra.main(version_base=None, config_path="configs", config_name="config")
@@ -166,6 +288,13 @@ def main(cfg: DictConfig) -> None:
         brightness=float(cfg.videomae.get("brightness", 0.4)),
         contrast=float(cfg.videomae.get("contrast", 0.4)),
         saturation=float(cfg.videomae.get("saturation", 0.4)),
+        hue=float(cfg.videomae.get("hue", 0.0)),
+        grayscale_p=float(cfg.videomae.get("grayscale_p", 0.0)),
+        blur_p=float(cfg.videomae.get("blur_p", 0.0)),
+        blur_sigma=tuple(cfg.videomae.get("blur_sigma", (0.1, 2.0))),
+        blur_kernel=int(cfg.videomae.get("blur_kernel", 23)),
+        solarize_p=float(cfg.videomae.get("solarize_p", 0.0)),
+        solarize_threshold=float(cfg.videomae.get("solarize_threshold", 0.5)),
     )
 
     dataset = UnlabeledVideoClipDataset(
@@ -200,6 +329,9 @@ def main(cfg: DictConfig) -> None:
         decoder_num_heads=int(cfg.videomae.decoder_num_heads),
         mask_ratio=float(cfg.videomae.mask_ratio),
         norm_pix_loss=bool(cfg.videomae.norm_pix_loss),
+        drop_path=float(cfg.videomae.get("drop_path", 0.0)),
+        grad_checkpointing=bool(cfg.videomae.get("grad_checkpointing", False)),
+        decoder_mask_ratio=float(cfg.videomae.get("decoder_mask_ratio", 0.0)),
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     print(
@@ -232,6 +364,7 @@ def main(cfg: DictConfig) -> None:
     ckpt_path = Path(cfg.training.checkpoint_path).resolve()
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
     snapshot_every = int(cfg.training.get("snapshot_every", 50))
+    probe_every = int(cfg.training.get("probe_every", 0))
     last_path = ckpt_path.with_name(ckpt_path.stem + "_last" + ckpt_path.suffix)
 
     init_wandb(cfg, default_run_name=ckpt_path.stem)
@@ -359,10 +492,35 @@ def main(cfg: DictConfig) -> None:
             )
             print(f"  Saved encoder to {ckpt_path} (epoch {epoch + 1})")
 
+        # Inline probe (fire-and-forget; never aborts training).
+        if probe_every > 0 and (epoch + 1) % probe_every == 0:
+            try:
+                rng_state = capture_rng_state()
+                t_probe = time.time()
+                top1 = _inline_probe(model, cfg, device)
+                dt_probe = (time.time() - t_probe) / 60.0
+                restore_rng_state(rng_state)
+                print(
+                    f"  Probe @ ep {epoch + 1}: 5-NN top-1 = {top1:.4f}  "
+                    f"({dt_probe:.1f} min)"
+                )
+                wandb_log(
+                    {"videomae/probe_top1": top1, "epoch": epoch + 1},
+                    step=epoch + 1,
+                )
+            except Exception as e:  # noqa: BLE001 — probe must never kill training.
+                print(f"  Probe failed (non-fatal): {type(e).__name__}: {e}")
+
     if avg is None:
         print(f"Nothing to do: resume position ({start_epoch}) is already at epochs ({epochs}).")
     else:
         print(f"Done. Final videomae loss: {avg:.4f}")
+    # Sentinel so the launcher/cron knows training is complete and stops
+    # relaunching the tmux session.
+    done_path = ckpt_path.with_suffix(".done")
+    done_path.write_text(
+        f"epochs={epochs} loss={avg if avg is not None else 'NA'}\n"
+    )
     finish_wandb()
 
 

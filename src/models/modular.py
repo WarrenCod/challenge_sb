@@ -36,6 +36,7 @@ from models.temporal.dual_stream_transformer import DualStreamTransformerTempora
 from models.temporal.lstm import LSTMTemporal
 from models.temporal.mean_pool import MeanPoolTemporal
 from models.temporal.perceiver import PerceiverHead
+from models.temporal.st_head import STHeadTemporal
 from models.temporal.transformer import TransformerTemporal
 
 try:
@@ -60,6 +61,7 @@ TEMPORAL_REGISTRY: Dict[str, type] = {
     "diff_transformer": DiffTransformerTemporal,
     "dual_stream_transformer": DualStreamTransformerTemporal,
     "perceiver": PerceiverHead,
+    "st_head": STHeadTemporal,
 }
 CLASSIFIER_REGISTRY: Dict[str, type] = {
     "linear": LinearClassifier,

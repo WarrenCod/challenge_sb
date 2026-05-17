@@ -1,0 +1,38 @@
+# @package _global_
+# VideoMAE-pretrained tubelet ViT-S/16 + joint spatiotemporal Transformer head
+# over the FULL space-time token grid (T'·H'·W' = 392 tokens), mean-pooled
+# to (B, 384), then a linear classifier.
+#
+# Architectural contrast with videomae_perceiver / videomae_exp3p:
+#   - No query bottleneck (cross-attention into 16 queries) — every token
+#     mixes with every other across both axes in the head's 4 ST blocks.
+#   - No ST-block adapters grafted into the encoder. Encoder stays a clean
+#     spatial ViT; all spatiotemporal modelling lives in the head.
+#   - Aux losses (pair-direction, sym-KL, EMA-self-distill) are off by default.
+#     LLRD + heavy aug + EMA/SWA carry the recipe.
+model:
+  name: modular
+  num_classes: ${num_classes}
+  spatial:
+    name: videomae_vit
+    variant: vit_s_16
+    image_size: 224
+    num_frames: 4
+    tubelet_time: 2
+    checkpoint_path: ${hydra:runtime.cwd}/checkpoints/videomae_stage1.pt
+    drop_path: 0.15
+    drop_path_schedule: linear   # 0.0 (block 0) → 0.15 (block 11)
+    return_all_tokens: true      # exposes (B, T'=2, H'·W'=196, D=384) to the head
+    # space_time_layers omitted → no in-encoder adapters; head does all ST work.
+  temporal:
+    name: st_head
+    depth: 4
+    num_heads: 6
+    mlp_ratio: 4.0
+    dropout: 0.0
+    drop_path: 0.20              # linear 0.0 → 0.20 across the 4 head blocks
+    layer_scale_init: 1.0e-4
+    max_t_grid: 2                # T' = num_frames / tubelet_time
+    max_hw_count: 196            # H'·W' = 14·14 for ViT-S/16 @ 224 px
+  classifier:
+    name: linear

@@ -1,0 +1,80 @@
+# @package _global_
+# Stage 2 exp4 — VideoMAE encoder + joint ST-Transformer head + clean recipe.
+# Entry point: `python src/train.py experiment=videomae_exp4_sthead`
+#
+# Design intent: drop the Perceiver query-bottleneck and the ST-block encoder
+# adapters used in exp3p. Replace with a single 4-block joint spatiotemporal
+# Transformer that mixes the full 392 token grid, then mean-pool + linear.
+# Lean on the SOTA finetune recipe — LLRD 0.75, EMA, SWA, Mixup, CutMix, RandAug,
+# heavy DropPath/LayerScale — rather than on bespoke aux losses.
+defaults:
+  - override /model: videomae_st_head
+
+dataset:
+  num_frames: 4                  # hard cap (only 4 frames per clip)
+
+training:
+  batch_size: 32
+  # Top encoder block + head both at 5e-4; LLRD 0.75 takes block 0 to
+  # 5e-4 · 0.75^11 ≈ 2.1e-5. Slightly hotter than v2's 1.5e-4 because we
+  # have more head capacity to converge.
+  lr: 5.0e-4
+  llrd: 0.75
+  epochs: 100
+  warmup_epochs: 5               # linear warmup at the LP-FT unfreeze
+  weight_decay: 0.05
+  label_smoothing: 0.1
+  amp: true
+  amp_dtype: bf16
+  grad_clip: 1.0
+
+  # Heavy direction-safe aug: clip-consistent RRC + ColorJitter + RandAugment
+  # (no flip ops in torchvision RA) + clip-consistent RandomErasing.
+  aug_strength: strong
+  mixup_alpha: 0.2               # calibrated to this dataset (v2 leader used 0.2).
+  cutmix_alpha: 1.0              # clip-consistent rect → direction-safe (utils.cutmix_batch).
+
+  freeze_backbone_epochs: 5      # LP-FT: head warms up before encoder unfreezes.
+
+  ema: true
+  ema_decay: 0.9999
+  eval_on_ema: false             # report live-student val for ladder parity.
+
+  swa:
+    enabled: true
+    start_epoch: 70              # plateau window ep 70..100.
+
+  num_workers: 8
+  checkpoint_path: ${hydra:runtime.cwd}/checkpoints/videomae_exp4_sthead.pt
+  device: cuda
+  resume: true
+
+wandb:
+  enabled: true
+  run_name: videomae_exp4_sthead_v1
+  run_id: videomae_exp4_sthead_v1
+  tags: [track1, stage2, videomae, st_head, llrd, ema, swa, exp4, full_tokens]
+  notes: |
+    Stage 2 exp4 — VideoMAE-S/16 (Stage-1 init, full LLRD 0.75) + joint
+    spatiotemporal Transformer head (4 blocks, full attention over the
+    392 space-time tokens) + mean-pool + linear classifier.
+
+    Sketch:
+      Clip(B,4,3,224,224)
+        ──► VideoMAE-S encoder (12 ViT blocks, LLRD-unfrozen, drop_path 0→0.15)
+        ──► (B, 392, 384)
+        ──► reshape (B, T'=2, 196, 384) + factorized 3D head-PE (zero-init)
+        ──► 4 × _STBlock (LayerScale 1e-4, drop_path 0→0.20)
+        ──► LN → mean-pool over 392 tokens → (B, 384)
+        ──► Linear(384, 33) → logits
+
+    Recipe levers vs videomae_perceiver / exp3p:
+      + full encoder unfreeze (LLRD 0.75) — exp3p only adapted last 4 blocks
+      + heavy aug (strong: RA m=9 + RandErasing + Mixup 0.2 + CutMix 1.0)
+      + SWA (plateau window ep 70..100)
+      + EMA decay 0.9999
+      − no aux losses (pair-direction / sym-KL / EMA-self-distill removed)
+      − no query bottleneck — token-level joint attention in the head
+      − no in-encoder ST-block adapters
+
+    Loss = CE(label_smoothing=0.1) on Mixup/CutMix-mixed labels.

@@ -1,0 +1,103 @@
+# @package _global_
+# Stage 1 v2 — VideoMAE self-supervised pretraining on the unlabeled train+val+test pool.
+# Entry point: `python src/pretrain_videomae.py experiment=videomae_pretrain_v2`
+#
+# Diff vs v1: ViT-S→ViT-B, +grad checkpointing, +drop_path 0.1,
+# +VideoMAE-v2 dual masking (decoder_mask_ratio=0.5), epochs 800→1200,
+# +direction-safe DINO-style augs (hue, grayscale, gaussian blur, solarize),
+# +inline kNN probe every 200 ep, snapshot cadence 25→50.
+
+dataset:
+  pretrain_dirs:
+    - ${hydra:runtime.cwd}/processed_data/train
+    - ${hydra:runtime.cwd}/processed_data/val
+    - ${hydra:runtime.cwd}/processed_data/test
+
+videomae:
+  num_frames: 4
+  image_size: 224
+  tubelet_time: 2          # 4 input frames -> 2 temporal tubelets (each spans 2 frames)
+  tubelet_size: 16
+  # ViT-B/16
+  embed_dim: 768
+  depth: 12
+  num_heads: 12
+  mlp_ratio: 4.0
+  # Decoder kept asymmetric (~half of encoder width, same depth as v1).
+  decoder_embed_dim: 384
+  decoder_depth: 4
+  decoder_num_heads: 6
+  mask_ratio: 0.90         # canonical VideoMAE tube-mask on SSv2.
+  norm_pix_loss: true
+  # VideoMAE v2 — drop 50% of *masked* decoder queries during training.
+  # Visible positions are always kept. Saves ~10-15% wall-clock on our light
+  # decoder; acc-neutral in the paper. (Wang 2023 CVPR.)
+  decoder_mask_ratio: 0.5
+  # Standard ViT-B regularizer; linear ramp 0 → drop_path across 12 blocks.
+  drop_path: 0.1
+  # Off: encoder runs on only 39 visible tokens (90% masked), so peak memory at
+  # bs=32 stays under ~6 GB on a 24 GiB A5000. Bench: 49 ms/step at bs=32 bf16.
+  grad_checkpointing: false
+  # Direction-safe aug stack (clip-consistent — same params across all 4 frames).
+  # No flips, no rotations: SSv2 labels are direction-sensitive.
+  rrc_scale: [0.3, 1.0]            # widened from v1's (0.5, 1.0): standard MAE crop range.
+  rrc_ratio: [0.75, 1.3333]
+  brightness: 0.4
+  contrast: 0.4
+  saturation: 0.4
+  hue: 0.1                          # new in v2
+  grayscale_p: 0.2                  # new in v2 — clip-level (whole clip B/W or not).
+  blur_p: 0.5                       # new in v2 — clip-level Gaussian blur.
+  blur_sigma: [0.1, 2.0]
+  blur_kernel: 23
+  solarize_p: 0.2                   # new in v2 — clip-level, threshold on [0,1] tensors.
+  solarize_threshold: 0.5
+
+training:
+  # Eff batch 256 preserved (matches v1). ViT-B fits comfortably at bs=32 because
+  # the encoder only sees 10% of tokens after tube masking.
+  batch_size: 32
+  grad_accum: 8
+  base_lr: 1.5e-4          # actual lr = base_lr * effective_batch / 256
+  weight_decay: 0.05
+  warmup_epochs: 60        # 5% of 1200 (v1 was 40 / 800 = 5%).
+  epochs: 1200
+  amp: true                # bf16 (no GradScaler)
+  num_workers: 14          # 16-core box; v1 used 8 but the v2 aug stack
+                           # (clip-consistent blur k=23 + grayscale + solarize)
+                           # is CPU-heavy and starves the GPU at 8 workers.
+  grad_clip: 1.0
+  checkpoint_path: ${hydra:runtime.cwd}/checkpoints/videomae_stage1_v2.pt
+  snapshot_every: 50       # cheaper I/O at the longer schedule (was 25 in v1).
+  probe_every: 200         # in-loop kNN5 probe on 5K train clips; fire-and-forget.
+  device: cuda
+  resume: true
+
+wandb:
+  enabled: true
+  run_name: videomae_pretrain_v2
+  run_id: videomae_pretrain_v2
+  tags: [track1, stage1, videomae, pretraining, vit-b, videomae-v2-dual-mask]
+  notes: |
+    Stage 1 v2 — VideoMAE-B/16 on train+val+test clip pool (~58K clips, 4 frames each).
+    Direction-safe DINO-style augs. Tube-mask 0.90 + VideoMAE-v2 decoder dual-mask 0.5.
+    DropPath 0.1, grad checkpointing on (24 GiB A5000). 1200 ep, eff batch 256, bf16.
+    Output: checkpoints/videomae_stage1_v2.pt (encoder_state_dict for Stage 2 v2).
+
+    Sketch:
+      Clip(B,4,3,224,224) ──► Conv3d (2x16x16) ──► (B, 392, 768) + 3-D sin-cos pos-embed
+                                                                  │
+                                          Tube-mask 90% spatial (shared across t-slots)
+                                                                  │
+                                                  ViT-B/16 encoder (visible only, 39 tokens)
+                                                                  │
+                                          Scatter + decoder dual-mask 50% on masked queries
+                                                                  │
+                                          Decoder ViT 4-layer / 384d (~196 + 39 = 235 tokens)
+                                                                  │
+                                          Linear → per-tubelet 2·16·16·3 = 1536 channels
+
+    Loss = MSE(originally-masked AND decoder-kept positions, norm_pix=True).
+
+    Probe gate: by ep 400, videomae/probe_top1 must clear v1's implied level
+    (~0.30+). If not, abort and pivot to MGMAE.
