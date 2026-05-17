@@ -1,0 +1,23 @@
+# @package _global_
+# Stage 1 — V-JEPA v8a: v8 + slower EMA target update.
+# Hypothesis: v8 collapse at ep ~76 was target-encoder shortcut (predictor catches
+# up to a target that drifts too fast). Slowing EMA momentum forces the target to
+# lag the context more, so the predictor cannot lock onto a trivial mapping.
+# Everything else identical to v8 — only ema_momentum_{start,end} changed.
+
+defaults:
+  - vjepa_pretrain_v8
+  - _self_
+
+training:
+  ema_momentum_start: 0.9995   # v8: 0.999  → target updates ~2x slower
+  ema_momentum_end:   0.9999   # v8: 1.0    → never fully freeze
+  checkpoint_path: ${hydra:runtime.cwd}/checkpoints/vjepa_stage1_v8a.pt
+
+wandb:
+  run_name: vjepa_stage1_v8a_emafix
+  tags: [track1, stage1, vjepa, v8a, emafix, multimask, hybrid-predictor]
+  notes: |
+    v8a = v8 + slower EMA target (0.9995→0.9999 vs v8's 0.999→1.0).
+    Targets the ep-76 collapse: slower target = less predictor shortcut.
+    Everything else identical to v8.

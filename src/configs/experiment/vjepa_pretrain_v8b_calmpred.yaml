@@ -1,0 +1,23 @@
+# @package _global_
+# Stage 1 — V-JEPA v8b: v8 + less expressive predictor.
+# Hypothesis: hybrid 3-cross + 2-self (5 blocks) is over-capacity. A too-strong
+# predictor finds shortcuts that don't require the encoder to learn good features.
+# Cut to 2-cross + 1-self (3 blocks).
+
+defaults:
+  - vjepa_pretrain_v8
+  - _self_
+
+vjepa:
+  predictor_n_cross: 2   # v8: 3
+  predictor_n_self: 1    # v8: 2
+
+training:
+  checkpoint_path: ${hydra:runtime.cwd}/checkpoints/vjepa_stage1_v8b.pt
+
+wandb:
+  run_name: vjepa_stage1_v8b_calmpred
+  tags: [track1, stage1, vjepa, v8b, smaller-predictor]
+  notes: |
+    v8b = v8 + smaller predictor (2 cross + 1 self vs v8's 3+2).
+    Targets the ep-76 collapse: weaker predictor → encoder must do more work.
