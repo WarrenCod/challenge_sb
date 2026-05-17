@@ -34,6 +34,7 @@ from models.cnn_lstm import CNNLSTM
 from models.modular import build_modular_model
 from models.videomae import VideoMAEClassifier
 from models.vjepa2 import VJepa2Classifier
+from models.vjepa2_anticipator import VJepa2AnticipatorClassifier
 from models.vjepa2_forecast import VJepa2ForecastClassifier
 from models.vjepa2_probe import VJepa2ProbeClassifier
 from utils import (
@@ -120,6 +121,22 @@ def build_model(cfg: DictConfig) -> nn.Module:
             probe_mlp_ratio=int(cfg.model.get("probe_mlp_ratio", 4)),
             bottleneck_n_tokens=int(cfg.model.get("bottleneck_n_tokens", 8)),
             bottleneck_n_heads=int(cfg.model.get("bottleneck_n_heads", 8)),
+        )
+    if name == "vjepa2_anticipator":
+        return VJepa2AnticipatorClassifier(
+            num_classes=num_classes,
+            hf_id=str(cfg.model.get("hf_id", "facebook/vjepa2-vitl-fpc64-256")),
+            pretrained=bool(cfg.model.pretrained),
+            num_frames=int(cfg.dataset.num_frames),
+            image_size=int(cfg.model.get("image_size", 256)),
+            patch_size=int(cfg.model.get("patch_size", 16)),
+            drop_path=float(cfg.model.get("drop_path", 0.3)),
+            head_dropout=float(cfg.model.get("head_dropout", 0.1)),
+            probe_n_blocks=int(cfg.model.get("probe_n_blocks", 2)),
+            probe_n_heads=int(cfg.model.get("probe_n_heads", 16)),
+            probe_mlp_ratio=int(cfg.model.get("probe_mlp_ratio", 4)),
+            n_global_queries=int(cfg.model.get("n_global_queries", 16)),
+            n_future_tokens=int(cfg.model.get("n_future_tokens", 32)),
         )
     if name == "cmt":
         return CMT(
@@ -276,17 +293,35 @@ def main(cfg: DictConfig) -> None:
     # 23 extra folders under an older numeric scheme that duplicate canonical clips
     # under wrong labels; leaving them in poisons the CE signal.
     val_dir = Path(cfg.dataset.val_dir).resolve()
-    canonical_classes = {p.name for p in val_dir.iterdir() if p.is_dir()}
-    all_samples = [s for s in all_samples if s[0].parent.name in canonical_classes]
+    val_dir_usable = val_dir.is_dir() and any(p.is_dir() for p in val_dir.iterdir())
+    if val_dir_usable:
+        canonical_classes = {p.name for p in val_dir.iterdir() if p.is_dir()}
+        all_samples = [s for s in all_samples if s[0].parent.name in canonical_classes]
 
     max_samples = cfg.dataset.get("max_samples")
     if max_samples is not None:
         all_samples = all_samples[: int(max_samples)]
 
-    train_samples, val_samples = split_train_val(
-        all_samples,
-        val_ratio=float(cfg.dataset.val_ratio),
-        seed=int(cfg.dataset.seed),
+    if val_dir_usable:
+        # External val_dir is the real signal (matches Kaggle); internal split has
+        # leaked overlap with train and inflates val_acc. Use 100% of train_dir for
+        # training and the entire external val_dir for evaluation.
+        train_samples = all_samples
+        val_samples = collect_video_samples(val_dir)
+        if max_samples is not None:
+            val_samples = val_samples[: int(max_samples)]
+        val_root_dir = val_dir
+    else:
+        train_samples, val_samples = split_train_val(
+            all_samples,
+            val_ratio=float(cfg.dataset.val_ratio),
+            seed=int(cfg.dataset.seed),
+        )
+        val_root_dir = train_dir
+    print(
+        f"Training samples: {len(train_samples)}  Validation samples: {len(val_samples)} "
+        f"(source: {'external val_dir' if val_dir_usable else 'internal split'})",
+        flush=True,
     )
 
     # Match normalization to pretrained flag (ImageNet stats when using pretrained weights).
@@ -324,7 +359,7 @@ def main(cfg: DictConfig) -> None:
             sample_list=train_samples,
         )
     val_dataset = VideoFrameDataset(
-        root_dir=train_dir,
+        root_dir=val_root_dir,
         num_frames=int(cfg.dataset.num_frames),
         transform=eval_transform,
         sample_list=val_samples,

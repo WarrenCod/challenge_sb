@@ -13,6 +13,10 @@ dataset:
   seed: 42
   max_samples: null
   # Test-time augmentation for create_submission.py: list of temporal offsets
-  # (in fractions of a frame-step) to average. Default [0.0] = no TTA.
+  # (in fractions of a frame-step) to average. Default [0.0] = no temporal TTA.
   # Example: [-0.5, 0.0, 0.5] for 3-clip averaging.
   tta_offsets: [0.0]
+  # Spatial TTA: when true, evaluate left/center/right aspect-preserving square
+  # crops and average softmax probs. Multiplies with tta_offsets. No flips —
+  # SSv2 labels are direction-sensitive.
+  tta: false
