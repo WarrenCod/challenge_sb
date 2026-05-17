@@ -6,9 +6,16 @@
 #     needs gentler warmup to avoid early-epoch collapse.
 #   - weight_decay 0.05 -> 0.1: more params to regularise.
 #   - warmup_epochs 5 -> 8: matches the lr drop; cold init takes longer to settle.
-#   - epochs 30 -> 40: more capacity, more steps to converge.
+#   - epochs: 30 (all anticipator/forecast runs plateau by 20-25).
 #   - drop_path 0.2 -> 0.3 (in model yaml): heavier backbone reg under the larger head.
 #   - checkpoint_path -> best_vjepa2_anticipator.pt (must not collide).
+#
+# Auxiliary motion supervision (opt-in, off by default):
+#   - num_aux_frames > 0: train dataset returns num_frames+num_aux_frames frames;
+#     model splits into visible (first num_frames) + future-target (rest).
+#   - aux_weight > 0: total_loss = ce + aux_weight * (1 - cos(future_pred, target)).
+#   Enable both at the CLI:
+#     ... training.num_aux_frames=4 training.aux_weight=0.5
 defaults:
   - override /model: vjepa2_anticipator
 
@@ -22,7 +29,7 @@ training:
   lr: 1e-4
   llrd: 0.85
   head_lr_mult: 5.0
-  epochs: 40
+  epochs: 30
   weight_decay: 0.1
   warmup_epochs: 8
   grad_clip: 1.0
@@ -31,6 +38,8 @@ training:
   label_smoothing: 0.1
   strong_clip_aug: true
   ema_decay: 0.9995
+  num_aux_frames: 0
+  aux_weight: 0.0
   checkpoint_path: ${hydra:runtime.cwd}/best_vjepa2_anticipator.pt
   device: cuda
 

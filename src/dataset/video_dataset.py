@@ -119,6 +119,7 @@ class VideoFrameDataset(Dataset):
         sample_list: Optional[List[Tuple[Path, int]]] = None,
         clip_transform: Optional[Callable[[List[Image.Image]], torch.Tensor]] = None,
         frame_offset: float = 0.0,
+        num_aux_frames: int = 0,
     ) -> None:
         """
         Args:
@@ -130,12 +131,17 @@ class VideoFrameDataset(Dataset):
                 tensor directly. Use this for clip-aware augmentations (RandomResizedCrop,
                 ColorJitter, RandAugment) applied identically across frames — required
                 whenever you want temporal coherence under strong aug.
+            num_aux_frames: When >0, return num_frames + num_aux_frames frames per sample.
+                Linspace covers the whole video; the first num_frames slots are the
+                "visible" model input, the last num_aux_frames slots are the future-frame
+                aux-supervision target. Eval and test datasets should keep this at 0.
         """
         if transform is None and clip_transform is None:
             raise ValueError("VideoFrameDataset needs either transform or clip_transform.")
 
         self.root_dir = Path(root_dir)
         self.num_frames = num_frames
+        self.num_aux_frames = num_aux_frames
         self.transform = transform
         self.clip_transform = clip_transform
         self.frame_offset = frame_offset
@@ -151,8 +157,9 @@ class VideoFrameDataset(Dataset):
     def __getitem__(self, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
         video_dir, label = self.samples[index]
         frame_paths = _list_frame_paths(video_dir)
+        total_frames = self.num_frames + self.num_aux_frames
         indices = _pick_frame_indices(
-            len(frame_paths), self.num_frames, offset=self.frame_offset
+            len(frame_paths), total_frames, offset=self.frame_offset
         )
 
         pil_frames: List[Image.Image] = []

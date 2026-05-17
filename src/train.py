@@ -156,6 +156,13 @@ def build_model(cfg: DictConfig) -> nn.Module:
     raise ValueError(f"Unknown model.name: {name}")
 
 
+def _split_logits(output):
+    """Models with aux supervision return (logits, aux_loss); others return logits."""
+    if isinstance(output, tuple):
+        return output[0], output[1]
+    return output, None
+
+
 def train_one_epoch(
     model: nn.Module,
     data_loader: DataLoader,
@@ -169,14 +176,21 @@ def train_one_epoch(
     epoch_label: str = "",
     mixup_alpha: float = 0.0,
     ema: Optional[ModelEMA] = None,
-) -> Tuple[float, float]:
-    """Returns (average loss, top-1 accuracy) on the training set for one epoch.
+    aux_weight: float = 0.0,
+) -> Tuple[float, float, float, float]:
+    """Returns (total_loss, ce_loss, aux_loss, top-1 accuracy) averaged over the epoch.
 
     With mixup_alpha > 0, accuracy is reported against the dominant label of each mixed
     pair (y_a). It's only a rough proxy for training fit; trust val/acc instead.
+
+    aux_loss is averaged only over batches that produced one; reported as 0.0 if the
+    model never returned an aux term (i.e., aux supervision off).
     """
     model.train()
-    running_loss = 0.0
+    running_total = 0.0
+    running_ce = 0.0
+    running_aux = 0.0
+    aux_samples = 0
     correct = 0
     total = 0
 
@@ -196,8 +210,9 @@ def train_one_epoch(
         stepped = True
         if amp and scaler is not None:
             with autocast(device_type=device.type, dtype=torch.float16):
-                logits = model(video_batch)
-                loss = lam * loss_fn(logits, y_a) + (1.0 - lam) * loss_fn(logits, y_b)
+                logits, aux_loss = _split_logits(model(video_batch))
+                ce = lam * loss_fn(logits, y_a) + (1.0 - lam) * loss_fn(logits, y_b)
+                loss = ce + aux_weight * aux_loss if (aux_loss is not None and aux_weight > 0.0) else ce
             scaler.scale(loss).backward()
             if grad_clip > 0:
                 scaler.unscale_(optimizer)
@@ -208,8 +223,9 @@ def train_one_epoch(
             # Scaler lowers the scale when it skipped the step due to inf/NaN grads.
             stepped = scaler.get_scale() >= prev_scale
         else:
-            logits = model(video_batch)
-            loss = lam * loss_fn(logits, y_a) + (1.0 - lam) * loss_fn(logits, y_b)
+            logits, aux_loss = _split_logits(model(video_batch))
+            ce = lam * loss_fn(logits, y_a) + (1.0 - lam) * loss_fn(logits, y_b)
+            loss = ce + aux_weight * aux_loss if (aux_loss is not None and aux_weight > 0.0) else ce
             loss.backward()
             if grad_clip > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
@@ -220,19 +236,30 @@ def train_one_epoch(
         if ema is not None and stepped:
             ema.update(model)
 
-        running_loss += float(loss.item()) * labels.size(0)
+        bsz = labels.size(0)
+        running_total += float(loss.item()) * bsz
+        running_ce += float(ce.item()) * bsz
+        if aux_loss is not None:
+            running_aux += float(aux_loss.item()) * bsz
+            aux_samples += bsz
         predictions = logits.argmax(dim=1)
         correct += int((predictions == y_a).sum().item())
-        total += labels.size(0)
-        bar.set_postfix(
-            loss=running_loss / total,
-            acc=correct / total,
-            lr=optimizer.param_groups[0]["lr"],
-        )
+        total += bsz
+        postfix = {
+            "loss": running_total / total,
+            "acc": correct / total,
+            "lr": optimizer.param_groups[0]["lr"],
+        }
+        if aux_samples > 0:
+            postfix["ce"] = running_ce / total
+            postfix["aux"] = running_aux / aux_samples
+        bar.set_postfix(**postfix)
 
-    average_loss = running_loss / max(total, 1)
+    avg_total = running_total / max(total, 1)
+    avg_ce = running_ce / max(total, 1)
+    avg_aux = running_aux / max(aux_samples, 1) if aux_samples > 0 else 0.0
     accuracy = correct / max(total, 1)
-    return average_loss, accuracy
+    return avg_total, avg_ce, avg_aux, accuracy
 
 
 @torch.no_grad()
@@ -341,6 +368,9 @@ def main(cfg: DictConfig) -> None:
     # RandomErasing, all consistent across frames). Used when training a temporal model
     # like TSM where per-frame independent crops would scramble the motion signal.
     use_strong_aug = bool(cfg.training.get("strong_clip_aug", False))
+    # Aux supervision (e.g. vjepa2_anticipator with future-frame regression):
+    # train dataset returns num_frames + num_aux_frames frames; val/test always 0.
+    num_aux_frames = int(cfg.training.get("num_aux_frames", 0))
     if use_strong_aug:
         train_clip_transform = build_strong_clip_transform(
             image_size=input_image_size, use_imagenet_norm=use_imagenet_norm
@@ -350,6 +380,7 @@ def main(cfg: DictConfig) -> None:
             num_frames=int(cfg.dataset.num_frames),
             clip_transform=train_clip_transform,
             sample_list=train_samples,
+            num_aux_frames=num_aux_frames,
         )
     else:
         train_dataset = VideoFrameDataset(
@@ -357,6 +388,7 @@ def main(cfg: DictConfig) -> None:
             num_frames=int(cfg.dataset.num_frames),
             transform=train_transform,
             sample_list=train_samples,
+            num_aux_frames=num_aux_frames,
         )
     val_dataset = VideoFrameDataset(
         root_dir=val_root_dir,
@@ -475,9 +507,10 @@ def main(cfg: DictConfig) -> None:
 
     mixup_alpha = float(cfg.training.get("mixup_alpha", 0.0))
 
+    aux_weight = float(cfg.training.get("aux_weight", 0.0))
     for epoch in range(start_epoch, int(cfg.training.epochs)):
         label = f"[{epoch + 1}/{cfg.training.epochs}]"
-        train_loss, train_acc = train_one_epoch(
+        train_loss, train_ce, train_aux, train_acc = train_one_epoch(
             model,
             train_loader,
             loss_fn,
@@ -490,26 +523,33 @@ def main(cfg: DictConfig) -> None:
             epoch_label=label,
             mixup_alpha=mixup_alpha,
             ema=ema,
+            aux_weight=aux_weight,
         )
         eval_model = ema.module if ema is not None else model
         val_loss, val_acc = evaluate_epoch(
             eval_model, val_loader, loss_fn, device, amp=amp_enabled, epoch_label=label
         )
 
+        aux_summary = f" aux {train_aux:.4f}" if train_aux > 0.0 else ""
         print(
             f"Epoch {epoch + 1}/{cfg.training.epochs} | "
-            f"train loss {train_loss:.4f} acc {train_acc:.4f} | "
+            f"train loss {train_loss:.4f} (ce {train_ce:.4f}{aux_summary}) "
+            f"acc {train_acc:.4f} | "
             f"val loss {val_loss:.4f} acc {val_acc:.4f}"
         )
+        log_payload = {
+            "train/loss": train_loss,
+            "train/ce_loss": train_ce,
+            "train/acc": train_acc,
+            "val/loss": val_loss,
+            "val/acc": val_acc,
+            "lr": optimizer.param_groups[0]["lr"],
+            "epoch": epoch + 1,
+        }
+        if train_aux > 0.0:
+            log_payload["train/aux_loss"] = train_aux
         wandb_log(
-            {
-                "train/loss": train_loss,
-                "train/acc": train_acc,
-                "val/loss": val_loss,
-                "val/acc": val_acc,
-                "lr": optimizer.param_groups[0]["lr"],
-                "epoch": epoch + 1,
-            },
+            log_payload,
             step=epoch + 1,
         )
 

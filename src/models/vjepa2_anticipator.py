@@ -177,6 +177,7 @@ class VJepa2AnticipatorClassifier(nn.Module):
         d = self.spatial.embed_dim
         self._n_spatial = (image_size // patch_size) ** 2  # 256 for default config
         self._num_classes = num_classes
+        self._num_frames = num_frames
         self._n_class_queries = num_classes
         self._n_global_queries = n_global_queries
 
@@ -211,8 +212,14 @@ class VJepa2AnticipatorClassifier(nn.Module):
         nn.init.trunc_normal_(self.global_head.weight, std=0.02)
         nn.init.zeros_(self.global_head.bias)
 
-    def forward(self, video: torch.Tensor) -> torch.Tensor:
-        tokens = self.spatial(video)                            # (B, 512, d)
+    def _forward_visible(self, visible: torch.Tensor):
+        """Encode visible frames and run the full classification head.
+
+        Returns ``(logits, future)``: ``future`` is the (B, K=32, d) anticipator
+        output, exposed so the aux supervision branch can pool and compare it
+        to the V-JEPA features of the actual future frames.
+        """
+        tokens = self.spatial(visible)                          # (B, 512, d)
         N_s = self._n_spatial
         t0 = tokens[:, :N_s]                                    # (B, 256, d) frames 1,2
         t1 = tokens[:, N_s : 2 * N_s]                           # (B, 256, d) frames 3,4
@@ -226,7 +233,7 @@ class VJepa2AnticipatorClassifier(nn.Module):
         )                                                       # (B, 768, d)
         future = self.anticipator(anticip_ctx)                  # (B, 32, d)
 
-        B = video.shape[0]
+        B = visible.shape[0]
         queries = torch.cat([self.class_queries, self.global_queries], dim=0)
         queries = queries.unsqueeze(0).expand(B, -1, -1)        # (B, 49, d)
         probe_ctx = torch.cat([t0, t1, motion, future], dim=1)  # (B, 800, d)
@@ -245,7 +252,37 @@ class VJepa2AnticipatorClassifier(nn.Module):
         class_logits = cos_diag / temperature
 
         global_logits = self.global_head(global_out)            # (B, 33)
-        return class_logits + global_logits
+        return class_logits + global_logits, future
+
+    def forward(self, video: torch.Tensor):
+        """Standard path: (B, T=4, C, H, W) -> logits (B, 33).
+
+        Aux-supervision path: (B, T=4+K, C, H, W) -> (logits, aux_loss).
+            - visible = video[:, :4]   (frames 1..4, the only frames available at test time)
+            - aux     = video[:, 4:]   (future frames, training-only target)
+            Aux features are encoded under torch.no_grad() — no backward through them.
+            Loss = 1 - cosine(mean-pool(anticipator out), mean-pool(future V-JEPA tokens)).
+        Aux is computed only when self.training is True; in eval, even if extra frames
+        slip through, we ignore them and return logits only.
+        """
+        T = video.shape[1]
+        n = self._num_frames
+        aux_active = self.training and T > n
+
+        visible = video[:, :n]
+        logits, future = self._forward_visible(visible)
+        if not aux_active:
+            return logits
+
+        with torch.no_grad():
+            future_video = video[:, n:].contiguous()
+            target_tokens = self.spatial(future_video)          # (B, 512, d)
+            target_pooled = target_tokens.mean(dim=1)           # (B, d)
+            target_pooled = F.normalize(target_pooled.float(), dim=-1)
+
+        future_pooled = F.normalize(future.mean(dim=1).float(), dim=-1)  # (B, d)
+        aux_loss = 1.0 - (future_pooled * target_pooled).sum(dim=-1).mean()
+        return logits, aux_loss
 
     def ordered_layers(self):
         """Shallowest -> deepest, for build_llrd_param_groups."""
