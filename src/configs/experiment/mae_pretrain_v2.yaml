@@ -1,0 +1,46 @@
+# @package _global_
+# Stage 1 — pure image-MAE, scaled up:
+#   ViT-B encoder, paper-best 512/8 decoder, 800 epochs, VideoMAE-v2 dual
+#   masking, bf16 + grad-checkpoint + grad-clip, paper-aligned augmentation
+#   (wider RRC scale, no ColorJitter).
+# Entry point: `python src/pretrain_mae.py experiment=mae_pretrain_v2`
+
+mae:
+  image_size: 224
+  patch_size: 16
+  embed_dim: 768            # ViT-B width
+  depth: 12                 # ViT-B depth
+  num_heads: 12             # ViT-B heads
+  mlp_ratio: 4.0
+  decoder_embed_dim: 512    # He et al. 2022 paper-best (was 192)
+  decoder_depth: 8          # He et al. 2022 paper-best (was 4)
+  decoder_num_heads: 16
+  mask_ratio: 0.75          # He et al. 2022 Fig. 5 optimum
+  dec_keep_ratio: 0.50      # VideoMAE-v2 §3.2 dual masking
+  drop_path: 0.10
+  drop_path_schedule: linear
+  grad_checkpoint: true
+  norm_pix_loss: true
+
+training:
+  batch_size: 256
+  base_lr: 1.5e-4           # effective lr = base_lr * batch_size / 256
+  weight_decay: 0.05
+  epochs: 800
+  warmup_epochs: 40
+  amp: true
+  amp_dtype: bfloat16
+  grad_clip: 1.0
+  num_workers: 8
+  checkpoint_path: ${hydra:runtime.cwd}/checkpoints/mae_stage1_v2.pt
+  snapshot_every: 100
+  device: cuda
+
+aug:
+  rrc_scale_min: 0.2        # MAE paper code default (was 0.5)
+  color_jitter: null        # REMOVED per Tab. 1e (was [0.4, 0.4, 0.4])
+
+wandb:
+  enabled: true
+  tags: [track1, stage1, mae, v2]
+  run_id: mae_pretrain_v2

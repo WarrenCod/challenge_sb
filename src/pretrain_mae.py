@@ -41,18 +41,30 @@ from utils import (
 )
 
 
-def build_mae_transforms(image_size: int = 224) -> "object":
-    """RandomResizedCrop + ColorJitter + ToTensor + 0.5/0.5 norm. No hflip (SSv2 labels are direction-sensitive)."""
+def build_mae_transforms(
+    image_size: int = 224,
+    rrc_scale_min: float = 0.5,
+    color_jitter=(0.4, 0.4, 0.4),
+) -> "object":
+    """RandomResizedCrop [+ ColorJitter] + ToTensor + 0.5/0.5 norm. No hflip (SSv2 labels are direction-sensitive).
+
+    Defaults preserve the original mae_pretrain recipe. The v2 recipe
+    (He et al. 2022 Tab. 1e) passes ``rrc_scale_min=0.2`` and
+    ``color_jitter=None`` to disable the jitter entirely.
+    """
     from torchvision import transforms as T
 
-    return T.Compose(
-        [
-            T.RandomResizedCrop(image_size, scale=(0.5, 1.0), ratio=(3 / 4, 4 / 3)),
-            T.ColorJitter(brightness=0.4, contrast=0.4, saturation=0.4),
-            T.ToTensor(),
-            T.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
-        ]
-    )
+    ops = [
+        T.RandomResizedCrop(image_size, scale=(float(rrc_scale_min), 1.0), ratio=(3 / 4, 4 / 3)),
+    ]
+    if color_jitter is not None and any(float(v) > 0 for v in color_jitter):
+        b, c, s = (float(color_jitter[0]), float(color_jitter[1]), float(color_jitter[2]))
+        ops.append(T.ColorJitter(brightness=b, contrast=c, saturation=s))
+    ops.extend([
+        T.ToTensor(),
+        T.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
+    ])
+    return T.Compose(ops)
 
 
 def build_optimizer(model: nn.Module, base_lr: float, weight_decay: float) -> torch.optim.Optimizer:
@@ -95,7 +107,13 @@ def main(cfg: DictConfig) -> None:
 
     # --- data ---
     train_dir = Path(cfg.dataset.train_dir).resolve()
-    transform = build_mae_transforms(image_size=int(cfg.mae.image_size))
+    aug_cfg = cfg.get("aug", {}) or {}
+    cj = aug_cfg.get("color_jitter", (0.4, 0.4, 0.4))
+    transform = build_mae_transforms(
+        image_size=int(cfg.mae.image_size),
+        rrc_scale_min=float(aug_cfg.get("rrc_scale_min", 0.5)),
+        color_jitter=(None if cj is None else tuple(cj)),
+    )
     dataset = FrameDataset(
         root_dir=train_dir,
         transform=transform,
@@ -125,6 +143,10 @@ def main(cfg: DictConfig) -> None:
         decoder_num_heads=int(cfg.mae.decoder_num_heads),
         mask_ratio=float(cfg.mae.mask_ratio),
         norm_pix_loss=bool(cfg.mae.norm_pix_loss),
+        dec_keep_ratio=float(cfg.mae.get("dec_keep_ratio", 1.0)),
+        drop_path=float(cfg.mae.get("drop_path", 0.0)),
+        drop_path_schedule=str(cfg.mae.get("drop_path_schedule", "constant")),
+        grad_checkpoint=bool(cfg.mae.get("grad_checkpoint", False)),
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     print(f"[mae] model = {n_params:.1f}M params")
@@ -140,7 +162,11 @@ def main(cfg: DictConfig) -> None:
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, make_lr_lambda(total_steps, warmup_steps))
 
     amp_enabled = bool(cfg.training.get("amp", True)) and device.type == "cuda"
-    scaler = GradScaler(device=device.type) if amp_enabled else None
+    amp_dtype_str = str(cfg.training.get("amp_dtype", "float16")).lower()
+    amp_dtype = torch.bfloat16 if amp_dtype_str in ("bfloat16", "bf16") else torch.float16
+    # bf16 has fp32-equivalent exponent range — no GradScaler needed (and not supported by it).
+    scaler = GradScaler(device=device.type) if (amp_enabled and amp_dtype is torch.float16) else None
+    grad_clip = float(cfg.training.get("grad_clip", 0.0))
 
     ckpt_path = Path(cfg.training.checkpoint_path).resolve()
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -188,16 +214,30 @@ def main(cfg: DictConfig) -> None:
 
             stepped = True
             if amp_enabled and scaler is not None:
-                with autocast(device_type=device.type, dtype=torch.float16):
+                # fp16 + GradScaler path
+                with autocast(device_type=device.type, dtype=amp_dtype):
                     loss, _, _ = model(imgs)
                 scaler.scale(loss).backward()
+                if grad_clip > 0:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 prev = scaler.get_scale()
                 scaler.step(optimizer)
                 scaler.update()
                 stepped = scaler.get_scale() >= prev
+            elif amp_enabled:
+                # bf16 path: no scaler, no overflow handling
+                with autocast(device_type=device.type, dtype=amp_dtype):
+                    loss, _, _ = model(imgs)
+                loss.backward()
+                if grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                optimizer.step()
             else:
                 loss, _, _ = model(imgs)
                 loss.backward()
+                if grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 optimizer.step()
 
             if stepped:
