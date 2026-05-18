@@ -101,8 +101,15 @@ def main(cfg: DictConfig) -> None:
 
     device_str = cfg.training.device
     if device_str == "cuda" and not torch.cuda.is_available():
-        print("CUDA not available; using CPU.")
-        device_str = "cpu"
+        # Hard-fail rather than silently degrade to CPU. A pretraining run on CPU
+        # is ~100× slower and produces useless wall-clock; the autonomous watchdog
+        # will retry on exit≠0 until the driver is back. See incident on 2026-05-17
+        # where an unnoticed CPU fallback burned ~24 h at epoch 458.
+        raise RuntimeError(
+            "training.device=cuda but torch.cuda.is_available() is False. "
+            "Refusing to fall back to CPU. Check the NVIDIA driver / "
+            "CUDA_VISIBLE_DEVICES, then relaunch."
+        )
     device = torch.device(device_str)
 
     # --- data ---
