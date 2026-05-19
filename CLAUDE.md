@@ -9,13 +9,21 @@
 
 ## Layout
 
+### Supervised classification (existing scaffold)
 - `src/train.py` — training loop. Saves best-by-val-acc checkpoint with full merged Hydra config inside the `.pt`. Also writes `_last.pt` every epoch for crash-safe resume.
 - `src/evaluate.py` — rebuilds model from checkpoint's embedded config; reports top-1 / top-5 on `dataset.val_dir`.
 - `src/create_submission.py` — inference on all `test_dir/video_*/`; writes `video_name,predicted_class` CSV.
 - `src/dataset/video_dataset.py` — `VideoFrameDataset` + `collect_video_samples`. Returns `(T, C, H, W)` tensors; label parsed from `NNN_Name` folder prefix.
-- `src/models/cnn_baseline.py` — ResNet18 + temporal mean-pool. Sole model in the slim scaffold; add new models alongside.
+- `src/models/cnn_baseline.py` — ResNet18 + temporal mean-pool.
+- `src/models/vit_classifier.py` — ViT-Ti (patch=14, 192-dim) + `AttentivePool` + linear head. Used by both supervised training and the LeWM probe.
 - `src/utils.py` — `set_seed`, `build_transforms`, `atomic_torch_save`, RNG capture/restore, resume cfg-hash.
 - `src/configs/` — Hydra: `config.yaml` composes `model/`, `data/`, `train/`, `experiment/`. Run from repo root.
+
+### LeWM self-supervised pipeline (new)
+- `src/models/lewm.py` — `SIGReg` + `TemporalPredictor` + `LeWM`. No action conditioning, no EMA, no stop-gradient. See `PLAN.md` for architecture details.
+- `src/pretrain.py` — LeWM pretraining loop. Uses all three splits (train + val + test, ~58K unlabeled clips). Separate Hydra config: `src/configs/pretrain_config.yaml`. Saves `lewm_pretrain.pt` (encoder only) and `lewm_pretrain_last.pt` (full resume state).
+- `src/probe.py` — loads encoder from `lewm_pretrain.pt`, attaches `AttentivePool` + linear head, trains on labeled train/val. Saves a standard checkpoint readable by `evaluate.py` and `create_submission.py`.
+- `src/configs/pretrain_config.yaml` — top-level Hydra config for `pretrain.py` (separate from `config.yaml`).
 
 Authoritative label CSVs live in `labels/` (`train_video_labels.csv`, `val_video_labels.csv`) but the dataset class parses labels from folder prefixes — keep both consistent.
 
@@ -29,18 +37,36 @@ Hardware: local CUDA GPU. Always default `training.device=cuda`.
 Run from `/Data/challenge_sb2/challenge_sb` (the Hydra `${hydra:runtime.cwd}` interpolations expect this):
 
 ```bash
-# Smoke test first — always — before any long run
-uv run python src/train.py experiment=baseline_from_scratch \
+# ── LeWM pipeline (primary approach) ──────────────────────────────────────
+
+# 1. Smoke test pretraining (always do this first)
+uv run python src/pretrain.py \
   dataset.max_samples=64 training.epochs=1 training.batch_size=4
 
-# Full training — ALWAYS wrap in tmux so SSH drops can't kill it
-tmux new -s train "uv run python src/train.py experiment=baseline_from_scratch 2>&1 | tee train.log"
-#   detach: Ctrl-b d   |   reattach: tmux attach -t train   |   list: tmux ls
+# 2. Full pretraining (~35K steps, a few hours on A5000)
+tmux new -s pretrain "uv run python src/pretrain.py 2>&1 | tee pretrain.log"
+#   detach: Ctrl-b d   |   reattach: tmux attach -t pretrain
 
-# Evaluate (foreground OK, fast)
+# 3. Smoke test probe
+uv run python src/probe.py pretrain_checkpoint=lewm_pretrain.pt \
+  dataset.max_samples=64 training.probe_epochs=1 training.batch_size=4
+
+# 4. Full probe (30 epochs frozen + 20 finetune)
+tmux new -s probe "uv run python src/probe.py pretrain_checkpoint=lewm_pretrain.pt \
+  training.probe_epochs=30 training.finetune_epochs=20 2>&1 | tee probe.log"
+
+# 5. Evaluate probe checkpoint
+uv run python src/evaluate.py training.checkpoint_path=lewm_probe.pt
+
+# 6. Submission
+uv run python src/create_submission.py training.checkpoint_path=lewm_probe.pt
+
+# ── Utilities ──────────────────────────────────────────────────────────────
+
+# Evaluate any checkpoint
 uv run python src/evaluate.py training.checkpoint_path=best_model.pt
 
-# Submission (foreground OK, ~1 min on 6913 test videos)
+# Submission from any checkpoint
 uv run python src/create_submission.py training.checkpoint_path=best_model.pt
 ```
 
@@ -73,4 +99,4 @@ processed_data/
 - **Smoke-test before long training.** Use `dataset.max_samples=64 training.epochs=1` to verify the pipeline before committing GPU hours.
 - **Every training run survives SSH disconnection.** Long `python src/train.py …` calls are never launched in the foreground — always wrap in `tmux`. Smoke tests can stay in foreground.
 - **User background:** comfortable with PyTorch; frame explanations accordingly. Briefly ground video-specific terms (TSM, V-JEPA, two-stream, etc.) when first used.
-- **Current goal:** new from-scratch implementation aimed at maximizing Track 1 val accuracy. Surface options with tradeoffs rather than picking unilaterally.
+- **Current goal:** LeWM self-supervised pretraining → attentive-pool probe → maximize Track 1 val accuracy. See `PLAN.md` for the full architecture and design rationale. Surface options with tradeoffs rather than picking unilaterally.
