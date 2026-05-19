@@ -1,18 +1,19 @@
 # @package _global_
 training:
-  batch_size: 8
-  lr: 0.0001
-  epochs: 5
-  num_workers: 2
-  # Where to save the best checkpoint (by validation accuracy)
+  batch_size: 16
+  lr: 0.0003
+  epochs: 20
+  num_workers: 4
   checkpoint_path: ${hydra:runtime.cwd}/best_model.pt
   device: cuda
-  # Off by default so existing experiments reproduce bit-for-bit.
-  amp: false
-  weight_decay: 0.0
-  warmup_epochs: 0
-  grad_clip: 0.0
-  # If true and <checkpoint_path>_last.pt exists with a matching config hash,
-  # resume model+optimizer+scheduler+scaler+RNG from it. Set false to force
-  # a fresh run (the existing _last file will be overwritten from epoch 0).
+
+  weight_decay: 0.05
+  warmup_epochs: 1
+  grad_clip: 1.0
+  label_smoothing: 0.0
+
+  amp: true
+  amp_dtype: bf16   # bf16 (no GradScaler) or fp16
+
+  # If <checkpoint_path>_last.pt exists with a matching cfg hash, resume from it.
   resume: true

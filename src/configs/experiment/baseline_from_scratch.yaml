@@ -1,4 +1,6 @@
 # @package _global_
-# Baseline experiment: ResNet18 + temporal average pooling
+# Track 1: ResNet18 from scratch + temporal mean-pool.
 defaults:
   - override /model: cnn_baseline
+model:
+  pretrained: false
