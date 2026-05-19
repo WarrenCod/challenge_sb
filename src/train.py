@@ -10,6 +10,7 @@ Pick an experiment under configs/experiment/. Override anything on the CLI, e.g.
 from __future__ import annotations
 
 import math
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -23,6 +24,7 @@ from tqdm.auto import tqdm
 
 from dataset.video_dataset import VideoFrameDataset, collect_video_samples
 from models.cnn_baseline import CNNBaseline
+from models.vit_classifier import ViTClassifier
 from utils import (
     atomic_torch_save,
     build_transforms,
@@ -39,6 +41,16 @@ def build_model(cfg: DictConfig) -> nn.Module:
     num_classes = int(cfg.model.num_classes)
     if name == "cnn_baseline":
         return CNNBaseline(num_classes=num_classes, pretrained=bool(cfg.model.pretrained))
+    if name == "vit_classifier":
+        return ViTClassifier(
+            num_classes=num_classes,
+            embed_dim=int(cfg.model.get("embed_dim", 192)),
+            depth=int(cfg.model.get("depth", 12)),
+            num_heads=int(cfg.model.get("num_heads", 3)),
+            patch_size=int(cfg.model.get("patch_size", 14)),
+            img_size=int(cfg.model.get("img_size", 224)),
+            drop_path_rate=float(cfg.model.get("drop_path_rate", 0.0)),
+        )
     raise ValueError(f"Unknown model.name: {name}")
 
 
@@ -152,9 +164,19 @@ def main(cfg: DictConfig) -> None:
     val_ds = VideoFrameDataset(val_dir, int(cfg.dataset.num_frames),
                                transform=eval_tf, sample_list=val_samples)
 
-    train_loader = DataLoader(train_ds, batch_size=int(cfg.training.batch_size), shuffle=True,
-                              num_workers=int(cfg.training.num_workers),
-                              pin_memory=(device.type == "cuda"))
+    use_weighted = bool(cfg.training.get("weighted_sampler", False))
+    if use_weighted:
+        labels = [s[1] for s in train_samples]
+        counts = Counter(labels)
+        sample_weights = torch.tensor([1.0 / counts[l] for l in labels])
+        sampler = torch.utils.data.WeightedRandomSampler(sample_weights, len(sample_weights))
+        train_loader = DataLoader(train_ds, batch_size=int(cfg.training.batch_size),
+                                  sampler=sampler, num_workers=int(cfg.training.num_workers),
+                                  pin_memory=(device.type == "cuda"))
+    else:
+        train_loader = DataLoader(train_ds, batch_size=int(cfg.training.batch_size), shuffle=True,
+                                  num_workers=int(cfg.training.num_workers),
+                                  pin_memory=(device.type == "cuda"))
     val_loader = DataLoader(val_ds, batch_size=int(cfg.training.batch_size), shuffle=False,
                             num_workers=int(cfg.training.num_workers),
                             pin_memory=(device.type == "cuda"))

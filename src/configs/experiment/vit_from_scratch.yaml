@@ -1,0 +1,20 @@
+# @package _global_
+# Track 1: ViT-Ti (patch=14, embed_dim=192) from scratch + attentive pool.
+# Same encoder architecture as LeWM — fair supervised vs. self-supervised comparison.
+defaults:
+  - override /model: vit_classifier
+
+dataset:
+  num_frames: 4      # our videos have exactly 4 frames
+
+training:
+  batch_size: 64
+  lr: 0.0003
+  epochs: 50
+  weight_decay: 0.05
+  warmup_epochs: 5
+  grad_clip: 1.0
+  label_smoothing: 0.1
+  weighted_sampler: true    # compensate for 19.6x class imbalance
+  amp: true
+  amp_dtype: bf16

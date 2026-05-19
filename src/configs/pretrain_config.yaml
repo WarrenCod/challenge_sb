@@ -1,0 +1,52 @@
+# Top-level Hydra config for pretrain.py (LeWM self-supervised pretraining).
+# Run from the repo root:
+#   python src/pretrain.py
+# Override on the CLI, e.g.:
+#   python src/pretrain.py training.epochs=50
+
+hydra:
+  run:
+    dir: outputs/pretrain/${now:%Y-%m-%d_%H-%M-%S}
+
+dataset:
+  # Use ALL splits for pretraining (no labels needed)
+  train_dir: ${hydra:runtime.cwd}/processed_data/train
+  val_dir:   ${hydra:runtime.cwd}/processed_data/val
+  test_dir:  ${hydra:runtime.cwd}/processed_data/test
+  num_frames: 4
+  seed: 42
+  max_samples: null
+
+model:
+  # Encoder (ViT-Ti)
+  embed_dim: 192
+  enc_depth: 12
+  enc_heads: 3
+  patch_size: 14
+  img_size: 224
+  drop_path_rate: 0.0
+  # Predictor (causal transformer)
+  pred_depth: 6
+  pred_heads: 16
+  pred_ff_dim: 2048
+  pred_dropout: 0.1
+  # SIGReg
+  sigreg_lambda: 0.09
+  sigreg_num_proj: 1024
+  sigreg_num_knots: 17
+  # Training objective
+  context_len: 2   # N=2: use predictions from positions with >= 2 context frames
+
+training:
+  batch_size: 128
+  lr: 5.0e-5
+  weight_decay: 1.0e-3
+  epochs: 100
+  warmup_steps: 1000
+  grad_clip: 1.0
+  num_workers: 6
+  device: cuda
+  amp: true
+  amp_dtype: bf16
+  checkpoint_path: ${hydra:runtime.cwd}/lewm_pretrain.pt
+  resume: true
