@@ -102,7 +102,7 @@ class TemporalPredictor(nn.Module):
             torch.full((T, T), float("-inf"), device=x.device, dtype=x.dtype),
             diagonal=1,
         )
-        out = self.transformer(x, mask=causal_mask, is_causal=True)
+        out = self.transformer(x, mask=causal_mask)
         return self.out_proj(out)
 
 

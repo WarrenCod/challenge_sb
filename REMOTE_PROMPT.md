@@ -37,7 +37,7 @@ full architecture spec, key constraints, and all run commands.
    ```
    tmux new -s pretrain "uv run python src/pretrain.py 2>&1 | tee pretrain.log"
    ```
-   Expected: ~35K steps, a few hours on A5000 24GB with batch=128 bf16.
+   Expected: ~45K steps, a few hours on A5000 24GB with batch=128 bf16.
 
 4. While pretraining runs, you can monitor the log:
    ```
@@ -49,13 +49,15 @@ full architecture spec, key constraints, and all run commands.
 5. After pretraining finishes (or at any checkpoint), smoke test the probe:
    ```
    uv run python src/probe.py pretrain_checkpoint=lewm_pretrain.pt \
-     dataset.max_samples=64 training.probe_epochs=1 training.batch_size=4
+     dataset.max_samples=64 training.probe_epochs=1 training.batch_size=4 \
+     training.checkpoint_path=lewm_probe.pt
    ```
 
 6. Full probe:
    ```
    tmux new -s probe "uv run python src/probe.py pretrain_checkpoint=lewm_pretrain.pt \
-     training.probe_epochs=30 training.finetune_epochs=20 2>&1 | tee probe.log"
+     training.probe_epochs=30 training.finetune_epochs=20 \
+     training.checkpoint_path=lewm_probe.pt 2>&1 | tee probe.log"
    ```
 
 7. Evaluate and submit:

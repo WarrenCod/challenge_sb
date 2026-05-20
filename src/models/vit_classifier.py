@@ -27,7 +27,13 @@ class AttentivePool(nn.Module):
 
 
 class ViTClassifier(nn.Module):
-    """ViT-Ti (patch=14) + attentive temporal pool + linear head."""
+    """ViT-Ti (patch=14) + optional projector + attentive temporal pool + linear head.
+
+    use_projector=True: attaches a 1-layer MLP + BatchNorm1d after the CLS token,
+    matching the LeWM projector. Load pretrained projector weights into self.projector
+    when probing from a LeWM checkpoint. The projector must be kept in eval() during
+    probe training (frozen BN uses running stats, not batch stats).
+    """
 
     def __init__(
         self,
@@ -39,6 +45,7 @@ class ViTClassifier(nn.Module):
         img_size: int = 224,
         mlp_ratio: float = 4.0,
         drop_path_rate: float = 0.0,
+        use_projector: bool = False,
     ) -> None:
         super().__init__()
         self.encoder = VisionTransformer(
@@ -55,6 +62,12 @@ class ViTClassifier(nn.Module):
             class_token=True,
             drop_path_rate=drop_path_rate,
         )
+        # Mirrors LeWM.projector exactly. Identity when not loading from pretrain.
+        self.projector: nn.Module = (
+            nn.Sequential(nn.Linear(embed_dim, embed_dim), nn.BatchNorm1d(embed_dim))
+            if use_projector
+            else nn.Identity()
+        )
         self.pool = AttentivePool(embed_dim)
         self.head = nn.Linear(embed_dim, num_classes)
 
@@ -62,5 +75,6 @@ class ViTClassifier(nn.Module):
         """video: (B, T, C, H, W) → logits: (B, num_classes)"""
         B, T, C, H, W = video.shape
         cls = self.encoder(video.reshape(B * T, C, H, W))  # (B*T, D)
-        cls = cls.view(B, T, -1)                           # (B, T, D)
-        return self.head(self.pool(cls))                   # (B, num_classes)
+        z = self.projector(cls)                             # (B*T, D)
+        z = z.view(B, T, -1)                               # (B, T, D)
+        return self.head(self.pool(z))                      # (B, num_classes)

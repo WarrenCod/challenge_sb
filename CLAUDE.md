@@ -53,7 +53,8 @@ uv run python src/probe.py pretrain_checkpoint=lewm_pretrain.pt \
 
 # 4. Full probe (30 epochs frozen + 20 finetune)
 tmux new -s probe "uv run python src/probe.py pretrain_checkpoint=lewm_pretrain.pt \
-  training.probe_epochs=30 training.finetune_epochs=20 2>&1 | tee probe.log"
+  training.probe_epochs=30 training.finetune_epochs=20 \
+  training.checkpoint_path=lewm_probe.pt 2>&1 | tee probe.log"
 
 # 5. Evaluate probe checkpoint
 uv run python src/evaluate.py training.checkpoint_path=lewm_probe.pt

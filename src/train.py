@@ -50,6 +50,7 @@ def build_model(cfg: DictConfig) -> nn.Module:
             patch_size=int(cfg.model.get("patch_size", 14)),
             img_size=int(cfg.model.get("img_size", 224)),
             drop_path_rate=float(cfg.model.get("drop_path_rate", 0.0)),
+            use_projector=bool(cfg.model.get("use_projector", False)),
         )
     raise ValueError(f"Unknown model.name: {name}")
 

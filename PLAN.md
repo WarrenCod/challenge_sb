@@ -68,12 +68,17 @@ Epps-Pulley normality test averaged over M random projections.
 
 ### Classification Head (probe only, `src/models/vit_classifier.py`)
 
+The paper probes the **post-projector** embedding z_t, not the raw CLS token.
+The projector is loaded from the pretrain checkpoint and kept frozen+eval during probe training.
+
 ```
-z: (B, T=4, 192)
-  → AttentivePool: Linear(192→1) per frame → softmax over T → weighted sum → (B, 192)
-  → Linear(192, 33)
-  → logits: (B, 33)
+frame → ViT-Ti CLS token → projector (MLP+BN, frozen, eval mode)
+      → AttentivePool over T=4 frames → (B, 192)
+      → Linear(192, 33) → logits (B, 33)
 ```
+
+`ViTClassifier(use_projector=True)` activates this path. The projector's BatchNorm
+must stay in eval() during probe training so BN uses running stats, not batch stats.
 
 ---
 
@@ -101,7 +106,7 @@ L = MSE(ẑ₃, z₃) + MSE(ẑ₄, z₄)  +  0.09 · SIGReg([z₁, z₂, z₃, 
 | Weight decay | 1e-3 | le-wm config |
 | LR schedule | LinearWarmup → CosineAnnealing | le-wm config |
 | Warmup | 1,000 steps | ~3% of total |
-| Epochs | 100 | le-wm default; ~35K steps total |
+| Epochs | 100 | le-wm default; ~45K steps total (58K clips / 128 ≈ 453 steps/epoch) |
 | Gradient clip | 1.0 | le-wm config |
 | Precision | bf16 | le-wm config |
 | DataLoader workers | 6 | le-wm config |

@@ -15,7 +15,6 @@ from __future__ import annotations
 import math
 from collections import Counter
 from pathlib import Path
-from typing import Optional
 
 import hydra
 import torch
@@ -27,7 +26,7 @@ from tqdm.auto import tqdm
 
 from dataset.video_dataset import VideoFrameDataset, collect_video_samples
 from models.vit_classifier import ViTClassifier
-from utils import atomic_torch_save, build_transforms, capture_rng_state, restore_rng_state, set_seed
+from utils import atomic_torch_save, build_transforms, set_seed
 
 
 # ---------------------------------------------------------------------------
@@ -180,11 +179,14 @@ def main(cfg: DictConfig) -> None:
         num_heads=enc_heads,
         patch_size=patch_size,
         img_size=img_size,
+        use_projector=True,  # probe on post-projector embedding z_t (paper §3 + eval code)
     ).to(device)
 
-    # Load encoder weights from pretrain checkpoint
+    # Load encoder + projector weights from pretrain checkpoint.
+    # The paper probes z_t = projector(CLS_token), not the raw CLS token.
     model.encoder.load_state_dict(pretrain_ckpt["encoder_state_dict"], strict=True)
-    print(f"[probe] loaded encoder from {pretrain_ckpt_path} "
+    model.projector.load_state_dict(pretrain_ckpt["projector_state_dict"], strict=True)
+    print(f"[probe] loaded encoder + projector from {pretrain_ckpt_path} "
           f"(epoch {pretrain_ckpt.get('epoch', '?')}, "
           f"pred_loss {pretrain_ckpt.get('pred_loss', float('nan')):.4f})", flush=True)
 
@@ -213,6 +215,7 @@ def main(cfg: DictConfig) -> None:
             "patch_size": patch_size,
             "img_size": img_size,
             "drop_path_rate": 0.0,
+            "use_projector": True,  # must match model at load time
         },
         "dataset": OmegaConf.to_container(cfg.dataset, resolve=True),
         "training": OmegaConf.to_container(cfg.training, resolve=True),
@@ -220,8 +223,13 @@ def main(cfg: DictConfig) -> None:
 
     # ===== Phase 1: frozen probe =====
     probe_epochs = int(cfg.training.get("probe_epochs", 30))
-    for param in model.encoder.parameters():
-        param.requires_grad_(False)
+    # Freeze encoder AND projector. Keep projector.eval() at all times so BN uses
+    # its running statistics rather than batch statistics (representation must be
+    # deterministic and independent of what else is in the batch).
+    for module in [model.encoder, model.projector]:
+        module.eval()
+        for param in module.parameters():
+            param.requires_grad_(False)
 
     warmup = int(cfg.training.get("warmup_epochs", 2)) * len(train_loader)
     total_steps = probe_epochs * len(train_loader)
@@ -234,6 +242,9 @@ def main(cfg: DictConfig) -> None:
         label = f"probe [{epoch + 1}/{probe_epochs}]"
         tr_loss, tr_acc = run_epoch(model, train_loader, loss_fn, optimizer, scheduler,
                                     scaler, device, amp, amp_dtype, grad_clip, True, label)
+        # Restore eval on frozen modules after run_epoch called model.train()
+        model.encoder.eval()
+        model.projector.eval()
         vl_loss, vl_acc = run_epoch(model, val_loader, loss_fn, optimizer, scheduler,
                                     scaler, device, amp, amp_dtype, grad_clip, False, f"{label} val")
         print(f"  {label} | train {tr_acc:.4f} | val {vl_acc:.4f}", flush=True)

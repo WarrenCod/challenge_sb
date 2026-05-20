@@ -17,3 +17,6 @@ training:
 
   # If <checkpoint_path>_last.pt exists with a matching cfg hash, resume from it.
   resume: true
+
+  # probe.py — phase 2 finetune LR for the encoder (head keeps training.lr)
+  finetune_encoder_lr: 1.0e-5
