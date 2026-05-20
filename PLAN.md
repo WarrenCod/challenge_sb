@@ -110,7 +110,7 @@ L = MSE(ẑ₃, z₃) + MSE(ẑ₄, z₄)  +  0.09 · SIGReg([z₁, z₂, z₃, 
 | Gradient clip | 1.0 | le-wm config |
 | Precision | bf16 | le-wm config |
 | DataLoader workers | 6 | le-wm config |
-| Augmentations | **None** (resize + ImageNet normalize only) | faithful to paper |
+| Augmentations | **None** (resize + ImageNet normalize only) | confirmed from le-wm `utils.py` (`dt.dataset_stats.ImageNet`) |
 
 ---
 

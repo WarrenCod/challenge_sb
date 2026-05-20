@@ -47,7 +47,7 @@ def _build_loaders(cfg: DictConfig, device: torch.device):
         val_samples = val_samples[: int(max_s)]
     print(f"[probe] {len(train_samples)} train / {len(val_samples)} val videos", flush=True)
 
-    tf = build_transforms(is_training=False, use_imagenet_norm=False)
+    tf = build_transforms(is_training=False, use_imagenet_norm=True)
 
     train_ds = VideoFrameDataset(train_dir, int(cfg.dataset.num_frames),
                                  transform=tf, sample_list=train_samples)

@@ -125,7 +125,7 @@ def main(cfg: DictConfig) -> None:
     print(f"[pretrain] {len(all_samples)} total video clips", flush=True)
 
     # Use val-only transform (no augmentations — faithful to LeWM paper)
-    tf = build_transforms(is_training=False, use_imagenet_norm=False)
+    tf = build_transforms(is_training=False, use_imagenet_norm=True)
 
     # Dummy root — VideoFrameDataset uses the absolute paths in sample_list
     train_dir = Path(cfg.dataset.train_dir).resolve()
