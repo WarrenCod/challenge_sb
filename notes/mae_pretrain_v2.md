@@ -62,6 +62,58 @@ patches) │                            │    │  50 % subset of masked tokens
 - Watchdog: `*/2` + `@reboot` crontab calling
   `scripts/ensure_running.sh mae_pretrain_v2`. STOP file is the only halt.
 
+## Incident: 2026-05-19 reboot, watchdog gone
+
+- 2026-05-19 00:33: python process group died at epoch 572 (no traceback in log,
+  no `[robust] command exited` retry line → the `train_robust.sh` wrapper was
+  killed too, so retry-on-failure couldn't fire).
+- 2026-05-19 09:08: host rebooted. `@reboot` did not fire because the user
+  crontab was empty (`crontab -l` returned no entries). `ensure_running.log`
+  shows ticks through 2026-05-18 11:02:46, then nothing — the crontab was
+  removed or lost sometime after that.
+- 2026-05-19 10:28: reinstalled crontab (`*/2` + `@reboot`) calling
+  `scripts/ensure_running.sh mae_pretrain_v2 src/pretrain_mae.py`, manually
+  triggered one tick. Process resumed from epoch 573/800.
+
+Resume-point trail in the log: 315 → 458 → 458 → 535 → 565 → 572 → 573 — the
+chain has crashed ≥5 times across two reboots, but each crash lost at most
+~30 min (≤3 epochs at ~9 min/ep). Loss is stable around 0.243 at LR 3.7e-5
+near the cosine tail.
+
+## 2026-05-19 13:45: cron → systemd cutover
+
+The reinstalled crontab got wiped again ~3 h later (cron *was* firing
+through 13:14:01 per the ensure-running lock mtime, then gone by 13:39).
+Cron is unusable on jabiru. Switched the `*/2` watchdog to a systemd-user
+timer + oneshot service (units were already drafted at
+`~/.config/systemd/user/mae-pretrain-v2.{timer,service}` from 2026-05-18).
+Edited the timer from `OnBootSec=30s + OnUnitActiveSec=2min` to
+`OnCalendar=*:0/2` + `Persistent=true` so it survives a slow user-manager
+start at boot (the `OnBootSec` form wedged after today's reboot, hence
+the original gap). Removed the crontab entirely; the running process is
+unaffected. Linger is on, so user services survive logout + reboot.
+
+## Incident: 2026-05-20 systemd watchdog couldn't revive after 00:33 death
+
+- Trainer died hard mid-epoch at **00:33** (ep 726/800, no `[robust] retry`
+  line — same nightly hard-kill pattern). From then the systemd timer fired
+  `ensure_running.sh` every 2 min but **nothing survived**: GPU idle, no
+  python proc, no new `[robust] launching` line in the log.
+- Root cause: the 05-19 cron→systemd cutover made the watchdog a `Type=oneshot`
+  service with the **default `KillMode=control-group`**. `ensure_running.sh`
+  backgrounds the trainer with `setsid nohup … &` then returns; the moment it
+  exits, systemd tears down the unit cgroup and SIGKILLs the just-launched
+  child (`setsid` changes session, not cgroup). Under cron this worked; under
+  systemd the trainer can never outlive the tick.
+- Fix: added **`KillMode=process`** to `mae-pretrain-v2.service`,
+  `daemon-reload`, triggered one tick → trainer survived, resumed from ep 725
+  (lost ~1 ep), GPU 100%, loss 0.237 @ lr 3.56e-6.
+- Also fixed a latent completion-detection gap: the run's ckpt is
+  `mae_stage1_v2_last.pt` but the watchdog checks `mae_pretrain_v2_last.pt`
+  (derived from exp_id). Added symlink so the `epoch>=total → touch .done`
+  path fires at 800; otherwise it would relaunch-loop after completion.
+- ETA to ep 800: ~74 ep × ~5 min ≈ 6 h.
+
 ## Results
 
 (filled in at end of run — best train loss curve, best Stage-2 probe

@@ -1,0 +1,36 @@
+# @package _global_
+# ViT-B/16 (MAE v2-pretrained) with TimeSformer-style divided space-time
+# attention in the last K blocks, plus the exp2k Perceiver temporal head over
+# the full per-frame token sequence.
+#
+# Identical structure to vit_mae_st_perceiver (ViT-S) except:
+#   - spatial.variant: vit_s_16 -> vit_b_16 (768/12/12, the new MAE Stage-1).
+#   - spatial.checkpoint_path: mae_stage1.pt -> mae_stage1_v2.pt.
+#   - temporal.num_heads: 6 -> 12 (768-dim tokens => 64-dim heads).
+# NOTE: spatial.pretrained is intentionally absent so train.py resolves
+#       use_imagenet_norm=False -> inputs normalized to [0.5,0.5,0.5], matching
+#       the MAE Stage-1 recipe.
+model:
+  name: modular
+  num_classes: ${num_classes}
+  spatial:
+    name: vit_mae
+    variant: vit_b_16
+    image_size: 224
+    checkpoint_path: ${hydra:runtime.cwd}/checkpoints/mae_stage1_v2.pt
+    drop_path: 0.30
+    drop_path_schedule: linear   # 0.0 (block 0) -> 0.30 (block 11), per-block
+    return_all_tokens: true
+    space_time_layers: 6
+    space_time_num_frames: 4
+  temporal:
+    name: perceiver
+    num_queries: 16
+    num_heads: 12                # 768/64 = 12 (ViT-S used 6 for 384-dim)
+    num_layers: 4
+    mlp_ratio: 4.0
+    dropout: 0.30
+    temporal_pos_init: sinusoidal_fixed_with_scale
+    max_frames: 4
+  classifier:
+    name: linear

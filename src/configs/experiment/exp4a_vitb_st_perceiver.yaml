@@ -1,0 +1,68 @@
+# @package _global_
+# exp4a (Track 1): Stage-2 on the NEW MAE v2 ViT-B/16 backbone, no distillation.
+# Ports the proven exp3a core (0.4938 real val) onto the bigger backbone and
+# strips every lever that was either off-limits or a measured wash:
+#   - backbone:  ViT-S/16 (MAE v1) -> ViT-B/16 (MAE v2). Main source of new headroom.
+#   - REMOVED:   distillation (no teacher of any kind; born-again gave ~+0.57 pp but
+#                is off-limits this run) -> replaced by SWA, which is NOT distillation.
+#   - REMOVED:   multi-clip consistency KL (wash on exp3a; never isolated a gain).
+#   - REMOVED:   mixup / cutmix (bad SSv2 label semantics; per project no-mixup rule).
+#   - KEPT:      K=6 divided ST blocks, full-token Perceiver (4 self-attn layers,
+#                sinusoidal+scale temporal pos), pair-direction aux (weight 0.3) —
+#                the one lever aimed at the real ceiling (pretend-vs-real, time-reversal).
+#   - ADDED:     SWA from ep 40 (averages EMA weights) for tail stability.
+# LLRD 0.70 -> 0.65 (deeper ViT-B; standard MAE-finetune practice).
+defaults:
+  - override /model: vit_mae_st_perceiver_b
+
+dataset:
+  num_frames: 4
+  seed: 1337
+
+training:
+  batch_size: 8                  # ViT-B + 788 KV tokens @ 768-dim; tune in smoke test
+  lr: 1.5e-4
+  llrd: 0.65
+  epochs: 60
+  warmup_epochs: 8
+  weight_decay: 0.05
+  label_smoothing: 0.15
+  strong_clip_aug: true
+  amp: true
+  grad_clip: 0.5
+  ema: true
+  ema_decay: 0.9999
+  num_workers: 8
+  checkpoint_path: ${hydra:runtime.cwd}/checkpoints/exp4a_vitb_st_perceiver.pt
+  device: cuda
+  pair_direction:
+    enabled: true
+    weight: 0.3
+    hidden_dim: 768
+  swa:
+    enabled: true
+    start_epoch: 40              # averages EMA weights over the cosine tail
+
+submission:
+  tta_clips: 1                   # 5-clip TTA measured as a wash on this line
+
+wandb:
+  enabled: true
+  run_name: exp4a_vitb_st_perceiver
+  run_id: exp4a_vitb_st_perceiver
+  tags:
+    [
+      track1,
+      stage2,
+      mae,
+      vit_b,
+      mae_v2,
+      perceiver,
+      timesformer,
+      spacetime,
+      no_distill,
+      ema,
+      swa,
+      pair_direction,
+      real_val,
+    ]
