@@ -1,0 +1,75 @@
+# @package _global_
+# exp4b (Track 1): identical architecture to exp4a (MAE v2 ViT-B/16 + K=6 ST +
+# full-token Perceiver + pair-direction aux), with an anti-overfit recipe.
+#
+# exp4a peaked at real val 0.4971 @ ep15, then overfit hard (train 0.77 / val
+# 0.49 by ep31; val-loss rising from ep13). Root causes, all addressed here
+# WITHOUT touching the architecture so any delta is attributable to the recipe:
+#   1. Temporal jitter was OFF (dataset.random_temporal_offset defaulted false),
+#      so every epoch saw the SAME 4 frames per video. -> turn it ON. This is
+#      the single most natural 4-frame video regularizer and is SSv2-safe
+#      (jitters the sampling offset within the stride; never reverses order).
+#   2. 60ep cosine kept LR high long past the ep~15 convergence point -> 30ep.
+#   3. SWA started at ep40, long after val plateaued -> start at ep18 so it
+#      averages a real post-peak tail instead of dead/memorized epochs.
+#   4. Slightly stronger weight decay (0.05 -> 0.10) on the deeper backbone.
+# Everything else is exp4a verbatim: K=6 divided ST, 4-layer Perceiver,
+# pair-direction aux (w=0.3), EMA 0.9999, drop_path 0.30, dropout 0.30,
+# label_smoothing 0.15, grad_clip 0.5, no mixup/cutmix, no hflip.
+defaults:
+  - override /model: vit_mae_st_perceiver_b
+
+dataset:
+  num_frames: 4
+  seed: 1337
+  random_temporal_offset: true   # NEW vs exp4a: per-epoch SSv2-safe temporal jitter
+
+training:
+  batch_size: 8
+  lr: 1.5e-4
+  llrd: 0.65
+  epochs: 30                     # was 60 (matched to ~ep15 convergence)
+  warmup_epochs: 4               # was 8 (kept proportional)
+  weight_decay: 0.10             # was 0.05
+  label_smoothing: 0.15
+  strong_clip_aug: true
+  amp: true
+  grad_clip: 0.5
+  ema: true
+  ema_decay: 0.9999
+  num_workers: 8
+  checkpoint_path: ${hydra:runtime.cwd}/checkpoints/exp4b_vitb_st_antioverfit.pt
+  device: cuda
+  pair_direction:
+    enabled: true
+    weight: 0.3
+    hidden_dim: 768
+  swa:
+    enabled: true
+    start_epoch: 18              # was 40 (averages the real post-peak tail)
+
+submission:
+  tta_clips: 1                   # 5-clip TTA measured as a wash on this line
+
+wandb:
+  enabled: true
+  run_name: exp4b_vitb_st_antioverfit
+  run_id: exp4b_vitb_st_antioverfit
+  tags:
+    [
+      track1,
+      stage2,
+      mae,
+      vit_b,
+      mae_v2,
+      perceiver,
+      timesformer,
+      spacetime,
+      no_distill,
+      ema,
+      swa,
+      pair_direction,
+      temporal_jitter,
+      anti_overfit,
+      real_val,
+    ]
