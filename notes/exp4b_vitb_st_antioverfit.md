@@ -27,4 +27,14 @@ Hypothesis: temporal jitter + schedule fit are the main movers; target ~0.50–0
 The hard confusion ceiling (pretend-vs-real, time-reversal) is a separate future
 lever and is NOT addressed here.
 
+## Run log
+
+- **Launched 2026-05-21 ~18:57** on the A5000 (Jabiru), after interrupting exp4a at ep32/60
+  (exp4a best 0.4971 preserved + submitted). Smoke-tested OK first; smoke ckpts removed.
+  Fresh start (no stale resume). wandb run `exp4b_vitb_st_antioverfit`. Watchdog =
+  systemd-user `exp4b-vitb-st-antioverfit.timer` (`*:0/2`), launching via venv python
+  (NOT `scripts/launch.sh`, whose bare-`python` has no torch on this box).
+  ~4.7 it/s ⇒ ~20 min/ep × 30 ep ≈ 10 h ETA.
+
 <!-- results appended after the run -->
+
