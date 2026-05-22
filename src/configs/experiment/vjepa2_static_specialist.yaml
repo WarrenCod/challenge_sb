@@ -1,0 +1,44 @@
+# @package _global_
+# Track-2: V-JEPA 2 static/intent specialist.
+#
+# Targets the classes the forecast/anticipator models collapse — static-start
+# actions (Picking-up, Spilling) and Pretending-vs-real. Two anti-collapse
+# mechanisms:
+#   - model: per-token motion-magnitude feature (which patches moved) so the
+#     probe can recognise the static regime instead of guessing a moving class.
+#   - training.loss=balanced_ce: inverse-frequency class weights so rare classes
+#     (Spilling 60, Pretending-put 68 samples) are not sacrificed.
+#
+# Hyperparams mirror vjepa2_l_256_probe (probe-based, light head): lr 1e-4,
+# drop_path 0.2, 30 epochs (plateau by 20-25 across all V-JEPA variants).
+defaults:
+  - override /model: vjepa2_static_specialist
+
+dataset:
+  num_frames: 4
+
+training:
+  optimizer: adamw
+  batch_size: 8
+  num_workers: 8
+  lr: 1e-4
+  llrd: 0.85
+  head_lr_mult: 5.0
+  epochs: 30
+  weight_decay: 0.05
+  warmup_epochs: 5
+  grad_clip: 1.0
+  amp: true
+  mixup_alpha: 0.2
+  label_smoothing: 0.1
+  strong_clip_aug: true
+  ema_decay: 0.9995
+  loss: balanced_ce
+  checkpoint_path: ${hydra:runtime.cwd}/best_vjepa2_static_specialist.pt
+  device: cuda
+
+wandb:
+  enabled: true
+  project: csc43m04ep
+  run_name: vjepa2-static-specialist-v1
+  tags: [track2, vjepa2, specialist, motion_magnitude, balanced_ce]

@@ -37,6 +37,7 @@ from models.vjepa2 import VJepa2Classifier
 from models.vjepa2_anticipator import VJepa2AnticipatorClassifier
 from models.vjepa2_forecast import VJepa2ForecastClassifier
 from models.vjepa2_probe import VJepa2ProbeClassifier
+from models.vjepa2_static_specialist import VJepa2StaticSpecialistClassifier
 from utils import (
     ModelEMA,
     atomic_torch_save,
@@ -121,6 +122,21 @@ def build_model(cfg: DictConfig) -> nn.Module:
             probe_mlp_ratio=int(cfg.model.get("probe_mlp_ratio", 4)),
             bottleneck_n_tokens=int(cfg.model.get("bottleneck_n_tokens", 8)),
             bottleneck_n_heads=int(cfg.model.get("bottleneck_n_heads", 8)),
+        )
+    if name == "vjepa2_static_specialist":
+        return VJepa2StaticSpecialistClassifier(
+            num_classes=num_classes,
+            hf_id=str(cfg.model.get("hf_id", "facebook/vjepa2-vitl-fpc64-256")),
+            pretrained=bool(cfg.model.pretrained),
+            num_frames=int(cfg.dataset.num_frames),
+            image_size=int(cfg.model.get("image_size", 256)),
+            patch_size=int(cfg.model.get("patch_size", 16)),
+            drop_path=float(cfg.model.get("drop_path", 0.2)),
+            head_dropout=float(cfg.model.get("head_dropout", 0.1)),
+            probe_n_blocks=int(cfg.model.get("probe_n_blocks", 2)),
+            probe_n_queries=int(cfg.model.get("probe_n_queries", 16)),
+            probe_n_heads=int(cfg.model.get("probe_n_heads", 16)),
+            probe_mlp_ratio=int(cfg.model.get("probe_mlp_ratio", 4)),
         )
     if name == "vjepa2_anticipator":
         return VJepa2AnticipatorClassifier(
@@ -414,7 +430,30 @@ def main(cfg: DictConfig) -> None:
 
     model = build_model(cfg).to(device)
     label_smoothing = float(cfg.training.get("label_smoothing", 0.0))
-    loss_fn = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+    loss_name = str(cfg.training.get("loss", "ce")).lower()
+    if loss_name in ("balanced_ce", "balanced"):
+        # Class-balanced CE: weight each class by inverse train frequency so rare
+        # classes (Spilling 60, Pretending-put 68) are not sacrificed. Directly
+        # targets the static/pretending classes that the forecast models collapse.
+        n_cls = int(cfg.model.num_classes)
+        counts = torch.zeros(n_cls, dtype=torch.double)
+        for _path, lbl in train_samples:
+            counts[int(lbl)] += 1.0
+        present = counts > 0
+        weights = torch.ones(n_cls, dtype=torch.double)
+        # sklearn-style "balanced": total / (n_present_classes * count_c)
+        weights[present] = counts[present].sum() / (
+            int(present.sum()) * counts[present]
+        )
+        loss_fn = nn.CrossEntropyLoss(
+            weight=weights.float().to(device), label_smoothing=label_smoothing
+        )
+        print(
+            f"[train] balanced CE: {int(present.sum())} classes, "
+            f"weight range [{weights[present].min():.3f}, {weights[present].max():.3f}]"
+        )
+    else:
+        loss_fn = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
 
     amp_enabled = bool(cfg.training.get("amp", False)) and device.type == "cuda"
     weight_decay = float(cfg.training.get("weight_decay", 0.0))

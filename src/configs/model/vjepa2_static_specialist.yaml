@@ -1,0 +1,18 @@
+# @package _global_
+# V-JEPA 2 ViT-L/16 + per-token motion-magnitude feature + AttnProbe.
+# The static/intent specialist: probe context is [t0, t1, motion] = 768 tokens.
+# Deliberately NO forecast/anticipator tokens — those collapse static-start
+# classes. Backbone gradient path identical to vjepa2_probe (t0/t1 keys only).
+model:
+  name: vjepa2_static_specialist
+  num_classes: ${num_classes}
+  hf_id: facebook/vjepa2-vitl-fpc64-256
+  pretrained: true
+  image_size: 256
+  patch_size: 16
+  drop_path: 0.2
+  head_dropout: 0.1
+  probe_n_blocks: 2
+  probe_n_queries: 16
+  probe_n_heads: 16
+  probe_mlp_ratio: 4
