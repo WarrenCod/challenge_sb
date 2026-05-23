@@ -38,6 +38,7 @@ from models.vjepa2_anticipator import VJepa2AnticipatorClassifier
 from models.vjepa2_forecast import VJepa2ForecastClassifier
 from models.vjepa2_probe import VJepa2ProbeClassifier
 from models.vjepa2_static_specialist import VJepa2StaticSpecialistClassifier
+from models.vjepa2_completion_aux import VJepa2CompletionAuxClassifier
 
 from losses import build_loss
 from utils import (
@@ -156,6 +157,22 @@ def build_model(cfg: DictConfig) -> nn.Module:
             n_global_queries=int(cfg.model.get("n_global_queries", 16)),
             n_future_tokens=int(cfg.model.get("n_future_tokens", 32)),
         )
+    if name == "vjepa2_completion_aux":
+        return VJepa2CompletionAuxClassifier(
+            num_classes=num_classes,
+            hf_id=str(cfg.model.get("hf_id", "facebook/vjepa2-vitl-fpc64-256")),
+            pretrained=bool(cfg.model.pretrained),
+            num_frames=int(cfg.dataset.num_frames),
+            image_size=int(cfg.model.get("image_size", 256)),
+            patch_size=int(cfg.model.get("patch_size", 16)),
+            drop_path=float(cfg.model.get("drop_path", 0.3)),
+            head_dropout=float(cfg.model.get("head_dropout", 0.1)),
+            probe_n_blocks=int(cfg.model.get("probe_n_blocks", 2)),
+            probe_n_heads=int(cfg.model.get("probe_n_heads", 16)),
+            probe_mlp_ratio=int(cfg.model.get("probe_mlp_ratio", 4)),
+            n_global_queries=int(cfg.model.get("n_global_queries", 16)),
+            n_future_tokens=int(cfg.model.get("n_future_tokens", 32)),
+        )
     if name == "cmt":
         return CMT(
             num_classes=num_classes,
@@ -175,10 +192,64 @@ def build_model(cfg: DictConfig) -> nn.Module:
 
 
 def _split_logits(output):
-    """Models with aux supervision return (logits, aux_loss); others return logits."""
+    """Models with aux supervision return (logits, aux_loss); others return logits.
+
+    aux_loss is one of:
+      - None (no aux this step)
+      - tensor (scalar; weighted by cfg.training.aux_weight — back-compat)
+      - dict[str, tensor|None] (new style; weighted by cfg.aux_weights[k])
+    """
     if isinstance(output, tuple):
         return output[0], output[1]
     return output, None
+
+
+def _apply_aux(
+    base_loss: torch.Tensor,
+    aux,
+    aux_weight_scalar: float,
+    aux_weights_dict,
+    log_warn: bool = True,
+) -> Tuple[torch.Tensor, float]:
+    """Add aux contribution to base_loss. Returns (loss, aux_value_for_logging).
+
+    Skips aux this step if it's non-finite or if any single aux term explodes
+    to > 10x the base CE loss (guards against runaway aux supervision).
+    aux_value_for_logging is 0.0 when no aux was actually added.
+    """
+    if aux is None:
+        return base_loss, 0.0
+    loss = base_loss
+    aux_log = 0.0
+    if isinstance(aux, dict):
+        if aux_weights_dict is None:
+            return base_loss, 0.0
+        for k, v in aux.items():
+            if v is None:
+                continue
+            w = float(aux_weights_dict.get(k, 0.0))
+            if w <= 0.0:
+                continue
+            if not torch.isfinite(v):
+                if log_warn:
+                    print(f"[train] aux '{k}' is non-finite ({v.item()}); skipping this step.")
+                continue
+            v_val = float(v.detach().item())
+            base_val = float(base_loss.detach().item())
+            if v_val > 10.0 * max(base_val, 1e-6):
+                if log_warn:
+                    print(
+                        f"[train] aux '{k}' loss {v_val:.4f} >> ce {base_val:.4f} "
+                        "(>10x); skipping this step."
+                    )
+                continue
+            loss = loss + w * v
+            aux_log += w * v_val
+        return loss, aux_log
+    # Back-compat scalar path.
+    if aux_weight_scalar <= 0.0 or not torch.isfinite(aux):
+        return base_loss, 0.0
+    return base_loss + aux_weight_scalar * aux, float(aux.detach().item())
 
 
 def train_one_epoch(
@@ -195,6 +266,7 @@ def train_one_epoch(
     mixup_alpha: float = 0.0,
     ema: Optional[ModelEMA] = None,
     aux_weight: float = 0.0,
+    aux_weights_dict: Optional[Dict[str, float]] = None,
 ) -> Tuple[float, float, float, float]:
     """Returns (total_loss, ce_loss, aux_loss, top-1 accuracy) averaged over the epoch.
 
@@ -212,6 +284,9 @@ def train_one_epoch(
     correct = 0
     total = 0
 
+    # Models that need access to original labels for masked aux losses opt in
+    # by setting a class-level ``needs_labels = True`` (e.g. vjepa2_completion_aux).
+    needs_labels = bool(getattr(model, "needs_labels", False))
     bar = tqdm(data_loader, desc=f"{epoch_label} train", leave=False, dynamic_ncols=True)
     for video_batch, labels in bar:
         # video_batch: (B, T, C, H, W), labels: (B,)
@@ -225,12 +300,17 @@ def train_one_epoch(
 
         optimizer.zero_grad(set_to_none=True)
 
+        def _forward():
+            if needs_labels:
+                return model(video_batch, labels=labels)
+            return model(video_batch)
+
         stepped = True
         if amp and scaler is not None:
             with autocast(device_type=device.type, dtype=torch.float16):
-                logits, aux_loss = _split_logits(model(video_batch))
+                logits, aux_loss = _split_logits(_forward())
                 ce = lam * loss_fn(logits, y_a) + (1.0 - lam) * loss_fn(logits, y_b)
-                loss = ce + aux_weight * aux_loss if (aux_loss is not None and aux_weight > 0.0) else ce
+                loss, aux_applied = _apply_aux(ce, aux_loss, aux_weight, aux_weights_dict)
             scaler.scale(loss).backward()
             if grad_clip > 0:
                 scaler.unscale_(optimizer)
@@ -241,9 +321,9 @@ def train_one_epoch(
             # Scaler lowers the scale when it skipped the step due to inf/NaN grads.
             stepped = scaler.get_scale() >= prev_scale
         else:
-            logits, aux_loss = _split_logits(model(video_batch))
+            logits, aux_loss = _split_logits(_forward())
             ce = lam * loss_fn(logits, y_a) + (1.0 - lam) * loss_fn(logits, y_b)
-            loss = ce + aux_weight * aux_loss if (aux_loss is not None and aux_weight > 0.0) else ce
+            loss, aux_applied = _apply_aux(ce, aux_loss, aux_weight, aux_weights_dict)
             loss.backward()
             if grad_clip > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
@@ -257,8 +337,8 @@ def train_one_epoch(
         bsz = labels.size(0)
         running_total += float(loss.item()) * bsz
         running_ce += float(ce.item()) * bsz
-        if aux_loss is not None:
-            running_aux += float(aux_loss.item()) * bsz
+        if aux_applied > 0.0:
+            running_aux += aux_applied * bsz
             aux_samples += bsz
         predictions = logits.argmax(dim=1)
         correct += int((predictions == y_a).sum().item())
@@ -531,6 +611,18 @@ def main(cfg: DictConfig) -> None:
     mixup_alpha = float(cfg.training.get("mixup_alpha", 0.0))
 
     aux_weight = float(cfg.training.get("aux_weight", 0.0))
+    # Dict-style aux weights (new style, used by models returning aux_loss dicts).
+    # Read top-level cfg.aux_weights; cap each at 0.15 per project rule.
+    aux_weights_dict: Optional[Dict[str, float]] = None
+    raw_dict = cfg.get("aux_weights", None)
+    if raw_dict is not None:
+        aux_weights_dict = {}
+        for k, v in raw_dict.items():
+            w = float(v)
+            if w > 0.15:
+                print(f"[train] aux_weights.{k}={w} exceeds project cap 0.15; clamping.")
+                w = 0.15
+            aux_weights_dict[k] = w
     for epoch in range(start_epoch, int(cfg.training.epochs)):
         label = f"[{epoch + 1}/{cfg.training.epochs}]"
         train_loss, train_ce, train_aux, train_acc = train_one_epoch(
@@ -547,6 +639,7 @@ def main(cfg: DictConfig) -> None:
             mixup_alpha=mixup_alpha,
             ema=ema,
             aux_weight=aux_weight,
+            aux_weights_dict=aux_weights_dict,
         )
         eval_model = ema.module if ema is not None else model
         val_loss, val_acc = evaluate_epoch(
