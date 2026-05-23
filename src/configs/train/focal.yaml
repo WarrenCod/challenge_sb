@@ -1,0 +1,25 @@
+# @package _global_
+# Focal-loss variant of the default training config. Select via:
+#   train=focal      at the CLI, or
+#   defaults: [- train: focal]  in a composition.
+#
+# losses.build_loss reads training.loss / training.focal_gamma /
+# training.focal_alpha and constructs FocalLoss from them.
+training:
+  batch_size: 8
+  lr: 0.0001
+  epochs: 5
+  num_workers: 2
+  checkpoint_path: ${hydra:runtime.cwd}/best_model.pt
+  device: cuda
+  amp: false
+  weight_decay: 0.0
+  warmup_epochs: 0
+  grad_clip: 0.0
+  resume: true
+  # --- focal loss switches ---
+  loss: focal
+  focal_gamma: 2.0
+  focal_alpha: null   # null=uniform; "balanced" for inverse-frequency from
+                       # train counts; a list[num_classes] for explicit weights.
+  label_smoothing: 0.0

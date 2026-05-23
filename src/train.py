@@ -38,6 +38,8 @@ from models.vjepa2_anticipator import VJepa2AnticipatorClassifier
 from models.vjepa2_forecast import VJepa2ForecastClassifier
 from models.vjepa2_probe import VJepa2ProbeClassifier
 from models.vjepa2_static_specialist import VJepa2StaticSpecialistClassifier
+
+from losses import build_loss
 from utils import (
     ModelEMA,
     atomic_torch_save,
@@ -429,31 +431,13 @@ def main(cfg: DictConfig) -> None:
     )
 
     model = build_model(cfg).to(device)
-    label_smoothing = float(cfg.training.get("label_smoothing", 0.0))
-    loss_name = str(cfg.training.get("loss", "ce")).lower()
-    if loss_name in ("balanced_ce", "balanced"):
-        # Class-balanced CE: weight each class by inverse train frequency so rare
-        # classes (Spilling 60, Pretending-put 68) are not sacrificed. Directly
-        # targets the static/pretending classes that the forecast models collapse.
-        n_cls = int(cfg.model.num_classes)
-        counts = torch.zeros(n_cls, dtype=torch.double)
-        for _path, lbl in train_samples:
-            counts[int(lbl)] += 1.0
-        present = counts > 0
-        weights = torch.ones(n_cls, dtype=torch.double)
-        # sklearn-style "balanced": total / (n_present_classes * count_c)
-        weights[present] = counts[present].sum() / (
-            int(present.sum()) * counts[present]
-        )
-        loss_fn = nn.CrossEntropyLoss(
-            weight=weights.float().to(device), label_smoothing=label_smoothing
-        )
-        print(
-            f"[train] balanced CE: {int(present.sum())} classes, "
-            f"weight range [{weights[present].min():.3f}, {weights[present].max():.3f}]"
-        )
-    else:
-        loss_fn = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+    # Per-class train sample counts: needed by balanced_ce (always) and by
+    # focal with focal_alpha=='balanced'. Cheap (~one int per sample) so we
+    # build it unconditionally and let the factory ignore it when unused.
+    class_counts = [0] * int(cfg.model.num_classes)
+    for _path, lbl in train_samples:
+        class_counts[int(lbl)] += 1
+    loss_fn = build_loss(cfg, class_counts=class_counts, device=device)
 
     amp_enabled = bool(cfg.training.get("amp", False)) and device.type == "cuda"
     weight_decay = float(cfg.training.get("weight_decay", 0.0))

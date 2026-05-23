@@ -1,0 +1,45 @@
+# @package _global_
+# Track-2: V-JEPA 2 static specialist with focal loss (vs the balanced_ce
+# variant in vjepa2_static_specialist.yaml). Same model, optimizer, scheduler,
+# and 30-epoch budget — only the loss changes — so the per-class diff against
+# vjepa2_static_specialist isolates the loss's effect on the collapse classes.
+#
+# Why focal here: balanced_ce upweighted rare classes (8.7× ratio) and
+# over-corrected early — pendulum-swung common twins like Putting-into into
+# the rare slot. Focal downweights easy examples regardless of class
+# frequency, so rare-but-hard classes get amplified without sacrificing
+# common-but-easy ones. focal_alpha=null starts uniform; flip to 'balanced'
+# (and optionally drop gamma to 1.0) for the hybrid.
+defaults:
+  - override /model: vjepa2_static_specialist
+
+dataset:
+  num_frames: 4
+
+training:
+  optimizer: adamw
+  batch_size: 8
+  num_workers: 8
+  lr: 1e-4
+  llrd: 0.85
+  head_lr_mult: 5.0
+  epochs: 30
+  weight_decay: 0.05
+  warmup_epochs: 5
+  grad_clip: 1.0
+  amp: true
+  mixup_alpha: 0.2
+  label_smoothing: 0.1
+  strong_clip_aug: true
+  ema_decay: 0.9995
+  loss: focal
+  focal_gamma: 2.0
+  focal_alpha: null
+  checkpoint_path: ${hydra:runtime.cwd}/checkpoints/vjepa2_focal_specialist.pt
+  device: cuda
+
+wandb:
+  enabled: true
+  project: csc43m04ep
+  run_name: vjepa2-focal-specialist-v1
+  tags: [track2, vjepa2, specialist, focal_loss, motion_magnitude]
