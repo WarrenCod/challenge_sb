@@ -200,8 +200,16 @@ def main(cfg: DictConfig) -> None:
         )
 
     # ---- write outputs ---------------------------------------------------
+    # If the checkpoint lives under a ``checkpoints/`` dir, write diagnostics
+    # to the sibling ``analysis/`` dir (so outputs don't clutter the root).
+    # Otherwise fall back to the checkpoint's parent (legacy behaviour).
     stem = checkpoint_path.stem
-    out_dir = checkpoint_path.parent
+    ckpt_parent = checkpoint_path.parent
+    if ckpt_parent.name == "checkpoints":
+        out_dir = ckpt_parent.parent / "analysis"
+        out_dir.mkdir(exist_ok=True)
+    else:
+        out_dir = ckpt_parent
 
     per_class_csv = out_dir / f"{stem}_per_class.csv"
     with per_class_csv.open("w", newline="", encoding="utf-8") as f:
