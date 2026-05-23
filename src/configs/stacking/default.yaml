@@ -13,7 +13,14 @@ stacking:
   base_models: []                 # list of cache filenames (.npz) for fit / predict
   stacker_path: stacking_cache/stacker.joblib   # predict_stacker.py reads from here
   out_path: stacking_cache/stacker.joblib       # fit_stacker.py writes to here
-  feature_mode: concat_probs      # concat_probs | concat_logits | per_class
-  C: 1.0                          # sklearn LogisticRegression C (inverse L2 strength)
+  # feature_mode: concat_probs | concat_logits | interaction
+  #              | concat_logits_interaction | per_class | auto
+  # "auto" runs 5-fold CV across the 4 multinomial modes and picks the best.
+  feature_mode: concat_probs
+  C: 1.0                          # float | "auto" (sweep {0.1, 0.3, 1.0, 3.0, 10.0})
   class_weight: null              # null | "balanced"
   force: false                    # cache_predictions.py: overwrite existing .npz
+  # forward_select.py options:
+  min_gain: 0.001                 # greedy stop threshold (CV delta)
+  select_feature_mode: concat_probs  # feature_mode used for per-step ranking
+  select_C: 1.0                   # C used for per-step ranking (final refit can use auto)
