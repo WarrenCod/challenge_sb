@@ -14,18 +14,28 @@ Run from the repo root::
         stacking.feature_mode=concat_probs
 
 Feature modes (stacking.feature_mode):
-    concat_probs:   (N, num_models * num_classes) — raw softmax concatenated
-    concat_logits:  same but log(probs + 1e-9) — often more linear-friendly
-    per_class:      one binary one-vs-rest LR per class; features for class c
-                    are just the M models' probabilities for class c.
+    concat_probs:               (N, M * C) — raw softmax concatenated
+    concat_logits:              (N, M * C) — log(probs + 1e-9), often more linear
+    interaction:                (N, (M + C(M,2)) * C) — concat_probs + pair products of softmax
+    concat_logits_interaction:  (N, (M + C(M,2)) * C) — concat_logits + pair products
+    per_class:                  one binary OvR LR per class; class c sees (N, M)
+    auto:                       sweep {concat_probs, concat_logits, interaction,
+                                concat_logits_interaction} via 5-fold CV; pick best.
+
+Regularization (stacking.C):
+    float:  fixed C
+    auto:   sweep C in {0.1, 0.3, 1.0, 3.0, 10.0} under the chosen feature_mode;
+            pick best CV.
 
 The persisted .joblib carries enough metadata for predict_stacker.py to refuse
-mis-ordered test caches: base_model_files, class_order, feature_mode, M, C.
+mis-ordered test caches: base_model_files, class_order, feature_mode, C,
+cv_seed, num_models.
 """
 
 from __future__ import annotations
 
 import sys
+from itertools import combinations
 from pathlib import Path
 
 # Make src/ importable
@@ -40,6 +50,11 @@ from hydra.utils import get_original_cwd
 from omegaconf import DictConfig, ListConfig
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold
+
+# Sweep grids for auto-tuning.
+ALL_FEATURE_MODES = ("concat_probs", "concat_logits", "interaction", "concat_logits_interaction")
+C_SWEEP = (0.1, 0.3, 1.0, 3.0, 10.0)
+CV_SEED = 0
 
 
 def _resolve_under_launch_dir(p_str: str) -> Path:
@@ -65,15 +80,36 @@ def _load_cache(p: Path) -> Dict[str, Any]:
     return out
 
 
+def _pair_products(prob_stack: np.ndarray) -> np.ndarray:
+    """For each unordered pair (i, j) with i < j, return element-wise products.
+
+    Returns (N, num_pairs * C). Pairs are emitted in lexicographic order
+    (combinations(range(M), 2)) — predict_stacker.py asserts the same.
+    """
+    N, M, C = prob_stack.shape
+    pairs = list(combinations(range(M), 2))
+    if not pairs:
+        return np.zeros((N, 0), dtype=prob_stack.dtype)
+    out = np.empty((N, len(pairs), C), dtype=prob_stack.dtype)
+    for k, (i, j) in enumerate(pairs):
+        out[:, k] = prob_stack[:, i] * prob_stack[:, j]
+    return out.reshape(N, len(pairs) * C)
+
+
 def _build_features(prob_stack: np.ndarray, mode: str) -> np.ndarray:
     """prob_stack: (N, M, C). Returns concatenated feature matrix for non-
     per_class modes; returns prob_stack unchanged for per_class."""
+    N, M, C = prob_stack.shape
     if mode == "concat_probs":
-        N, M, C = prob_stack.shape
         return prob_stack.reshape(N, M * C)
     if mode == "concat_logits":
-        N, M, C = prob_stack.shape
         return np.log(prob_stack + 1e-9).reshape(N, M * C)
+    if mode == "interaction":
+        base = prob_stack.reshape(N, M * C)
+        return np.concatenate([base, _pair_products(prob_stack)], axis=1)
+    if mode == "concat_logits_interaction":
+        base = np.log(prob_stack + 1e-9).reshape(N, M * C)
+        return np.concatenate([base, _pair_products(prob_stack)], axis=1)
     if mode == "per_class":
         return prob_stack
     raise ValueError(f"Unknown stacking.feature_mode {mode!r}")
@@ -99,15 +135,14 @@ def _fit_per_class(
     C: float,
     class_weight,
 ) -> List[Optional[LogisticRegression]]:
-    """One binary LR per class. Returns list[num_classes] with None for absent
-    classes (no positive samples in y)."""
+    """One binary LR per class. Returns list[num_classes] with None for absent classes."""
     models: List[Optional[LogisticRegression]] = []
     for c in range(num_classes):
         yc = (y == c).astype(np.int64)
         if yc.sum() == 0:
             models.append(None)
             continue
-        Xc = prob_stack[:, :, c]  # (N, M) — each model's probability for class c
+        Xc = prob_stack[:, :, c]
         models.append(
             LogisticRegression(
                 max_iter=1000,
@@ -123,14 +158,12 @@ def _fit_per_class(
 def _predict_per_class(
     models: List[Optional[LogisticRegression]], prob_stack: np.ndarray
 ) -> np.ndarray:
-    """Returns (N, num_classes) score matrix from per-class binary LRs."""
     N = prob_stack.shape[0]
     C = len(models)
     out = np.full((N, C), -np.inf, dtype=np.float64)
     for c, m in enumerate(models):
         if m is None:
             continue
-        # P(class c | features for class c) — column index 1 is the positive class.
         out[:, c] = m.predict_proba(prob_stack[:, :, c])[:, 1]
     return out
 
@@ -138,14 +171,92 @@ def _predict_per_class(
 def _multinomial_predict(
     model: LogisticRegression, X: np.ndarray, num_classes: int
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Returns (proba_full, preds). Re-permutes columns if sklearn dropped any
-    class that was absent at fit time."""
     proba = model.predict_proba(X)
     if not np.array_equal(model.classes_, np.arange(num_classes)):
         full = np.zeros((proba.shape[0], num_classes), dtype=np.float64)
         full[:, model.classes_] = proba
         proba = full
     return proba, proba.argmax(axis=1)
+
+
+def _cv_eval(
+    prob_stack: np.ndarray,
+    y: np.ndarray,
+    num_classes: int,
+    feature_mode: str,
+    C: float,
+    class_weight,
+    seed: int = CV_SEED,
+) -> Tuple[float, float, np.ndarray, np.ndarray, np.ndarray]:
+    """5-fold stratified CV. Returns (cv_acc, baseline_acc, pc_total, pc_stacker, pc_baseline)."""
+    N = len(y)
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+    fold_stacker: List[float] = []
+    fold_baseline: List[float] = []
+    pc_total = np.zeros(num_classes, dtype=np.int64)
+    pc_stacker = np.zeros(num_classes, dtype=np.int64)
+    pc_baseline = np.zeros(num_classes, dtype=np.int64)
+
+    for tr_idx, va_idx in skf.split(np.arange(N), y):
+        if feature_mode == "per_class":
+            models = _fit_per_class(prob_stack[tr_idx], y[tr_idx], num_classes, C, class_weight)
+            scores = _predict_per_class(models, prob_stack[va_idx])
+            preds = scores.argmax(axis=1)
+        else:
+            X_tr = _build_features(prob_stack[tr_idx], feature_mode)
+            X_va = _build_features(prob_stack[va_idx], feature_mode)
+            lr = _fit_multinomial(X_tr, y[tr_idx], C, class_weight)
+            _, preds = _multinomial_predict(lr, X_va, num_classes)
+
+        baseline_preds = prob_stack[va_idx].mean(axis=1).argmax(axis=1)
+        fold_stacker.append(float((preds == y[va_idx]).mean()))
+        fold_baseline.append(float((baseline_preds == y[va_idx]).mean()))
+        for c in range(num_classes):
+            mask = y[va_idx] == c
+            n_c = int(mask.sum())
+            if n_c == 0:
+                continue
+            pc_total[c] += n_c
+            pc_stacker[c] += int(((preds == c) & mask).sum())
+            pc_baseline[c] += int(((baseline_preds == c) & mask).sum())
+
+    return (
+        float(np.mean(fold_stacker)),
+        float(np.mean(fold_baseline)),
+        pc_total,
+        pc_stacker,
+        pc_baseline,
+    )
+
+
+def _select_feature_mode(
+    prob_stack: np.ndarray, y: np.ndarray, num_classes: int, C: float, class_weight
+) -> Tuple[str, Dict[str, float]]:
+    """Sweep all 4 multinomial modes; pick the highest CV. Returns (winner, all_scores)."""
+    scores: Dict[str, float] = {}
+    print("\nfeature_mode=auto: sweeping all 4 multinomial modes (5-fold CV)...")
+    for m in ALL_FEATURE_MODES:
+        cv, _, _, _, _ = _cv_eval(prob_stack, y, num_classes, m, C, class_weight)
+        scores[m] = cv
+        print(f"  {m:<28}  cv={cv:.4f}")
+    winner = max(scores, key=lambda k: scores[k])
+    print(f"  -> picked feature_mode={winner} (cv={scores[winner]:.4f})")
+    return winner, scores
+
+
+def _select_C(
+    prob_stack: np.ndarray, y: np.ndarray, num_classes: int, feature_mode: str, class_weight
+) -> Tuple[float, Dict[float, float]]:
+    """Sweep C in C_SWEEP under the given feature_mode; pick best."""
+    scores: Dict[float, float] = {}
+    print(f"\nC=auto: sweeping {list(C_SWEEP)} under feature_mode={feature_mode}...")
+    for C in C_SWEEP:
+        cv, _, _, _, _ = _cv_eval(prob_stack, y, num_classes, feature_mode, float(C), class_weight)
+        scores[C] = cv
+        print(f"  C={C:>5}  cv={cv:.4f}")
+    winner = max(scores, key=lambda k: scores[k])
+    print(f"  -> picked C={winner} (cv={scores[winner]:.4f})")
+    return winner, scores
 
 
 @hydra.main(version_base=None, config_path="../configs", config_name="config")
@@ -205,56 +316,64 @@ def main(cfg: DictConfig) -> None:
     for p, c in zip(cache_paths, caches):
         print(f"  - {p.name}  cfg_hash={c['config_hash']}")
 
-    feature_mode = str(cfg.stacking.feature_mode)
-    Cval = float(cfg.stacking.get("C", 1.0))
+    raw_mode = str(cfg.stacking.feature_mode)
+    raw_C = cfg.stacking.get("C", 1.0)
     cw_cfg = cfg.stacking.get("class_weight", None)
     cw = None if cw_cfg in (None, "null", "None", "") else cw_cfg
 
-    # ---------- 5-fold stratified CV ----------
-    print(
-        f"\n5-fold stratified CV (feature_mode={feature_mode}, C={Cval}, "
-        f"class_weight={cw})..."
-    )
-    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=0)
-    fold_stacker: List[float] = []
-    fold_baseline: List[float] = []
-    pc_total = np.zeros(num_classes, dtype=np.int64)
-    pc_stacker = np.zeros(num_classes, dtype=np.int64)
-    pc_baseline = np.zeros(num_classes, dtype=np.int64)
+    # ---------- auto-select feature_mode and/or C ----------
+    feature_mode_scores: Optional[Dict[str, float]] = None
+    C_scores: Optional[Dict[float, float]] = None
 
+    feature_mode = raw_mode
+    if raw_mode == "auto":
+        # Use C=1.0 as the proxy when picking feature_mode (avoids combinatorial sweep).
+        proxy_C = 1.0 if str(raw_C) == "auto" else float(raw_C)
+        feature_mode, feature_mode_scores = _select_feature_mode(
+            prob_stack, y, num_classes, proxy_C, cw
+        )
+
+    if str(raw_C) == "auto":
+        if feature_mode == "per_class":
+            print("\nNote: C=auto with per_class is per-binary-LR; using default sweep on the multinomial proxy.")
+        Cval, C_scores = _select_C(prob_stack, y, num_classes, feature_mode, cw)
+    else:
+        Cval = float(raw_C)
+
+    feature_dim_msg = ""
+    if feature_mode == "interaction":
+        feature_dim_msg = f" (feature_dim={M * num_classes + (M * (M - 1) // 2) * num_classes})"
+    elif feature_mode == "concat_logits_interaction":
+        feature_dim_msg = f" (feature_dim={M * num_classes + (M * (M - 1) // 2) * num_classes})"
+    print(
+        f"\n5-fold stratified CV (feature_mode={feature_mode}{feature_dim_msg}, "
+        f"C={Cval}, class_weight={cw}, cv_seed={CV_SEED})..."
+    )
+
+    cv_acc, base_acc, pc_total, pc_stacker, pc_baseline = _cv_eval(
+        prob_stack, y, num_classes, feature_mode, Cval, cw
+    )
+
+    # Re-run fold-by-fold print with the final settings.
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=CV_SEED)
     for fold, (tr_idx, va_idx) in enumerate(skf.split(np.arange(N), y), start=1):
-        if feature_mode in ("concat_probs", "concat_logits"):
+        if feature_mode == "per_class":
+            models = _fit_per_class(prob_stack[tr_idx], y[tr_idx], num_classes, Cval, cw)
+            scores = _predict_per_class(models, prob_stack[va_idx])
+            preds = scores.argmax(axis=1)
+        else:
             X_tr = _build_features(prob_stack[tr_idx], feature_mode)
             X_va = _build_features(prob_stack[va_idx], feature_mode)
             lr = _fit_multinomial(X_tr, y[tr_idx], Cval, cw)
             _, preds = _multinomial_predict(lr, X_va, num_classes)
-        else:  # per_class
-            models = _fit_per_class(
-                prob_stack[tr_idx], y[tr_idx], num_classes, Cval, cw
-            )
-            scores = _predict_per_class(models, prob_stack[va_idx])
-            preds = scores.argmax(axis=1)
-
         baseline_preds = prob_stack[va_idx].mean(axis=1).argmax(axis=1)
         acc_s = float((preds == y[va_idx]).mean())
         acc_b = float((baseline_preds == y[va_idx]).mean())
-        fold_stacker.append(acc_s)
-        fold_baseline.append(acc_b)
-        for c in range(num_classes):
-            mask = y[va_idx] == c
-            n_c = int(mask.sum())
-            if n_c == 0:
-                continue
-            pc_total[c] += n_c
-            pc_stacker[c] += int(((preds == c) & mask).sum())
-            pc_baseline[c] += int(((baseline_preds == c) & mask).sum())
         print(
             f"  fold {fold}: stacker={acc_s:.4f}  avg-baseline={acc_b:.4f}  "
             f"delta={acc_s - acc_b:+.4f}"
         )
 
-    cv_acc = float(np.mean(fold_stacker))
-    base_acc = float(np.mean(fold_baseline))
     print(
         f"\nCV mean: stacker={cv_acc:.4f}  avg-baseline={base_acc:.4f}  "
         f"delta={cv_acc - base_acc:+.4f}"
@@ -262,9 +381,8 @@ def main(cfg: DictConfig) -> None:
     if cv_acc < base_acc:
         print(
             "WARNING: stacker CV accuracy is BELOW the simple-average baseline. "
-            "The meta-classifier is overfitting val noise. Try "
-            "stacking.feature_mode=concat_logits, lower stacking.C (e.g. 0.1), "
-            "or stacking.class_weight=balanced."
+            "The meta-classifier is overfitting val noise. Try feature_mode=auto "
+            "+ C=auto, or stacking.class_weight=balanced."
         )
 
     # ---------- per-class diff table ----------
@@ -284,13 +402,19 @@ def main(cfg: DictConfig) -> None:
 
     # ---------- final fit on full val ----------
     print("\nRefitting on full val set for the persisted stacker...")
-    if feature_mode in ("concat_probs", "concat_logits"):
-        X_full = _build_features(prob_stack, feature_mode)
+    if feature_mode == "per_class":
         final_model: Union[LogisticRegression, List[Optional[LogisticRegression]]] = (
-            _fit_multinomial(X_full, y, Cval, cw)
+            _fit_per_class(prob_stack, y, num_classes, Cval, cw)
         )
     else:
-        final_model = _fit_per_class(prob_stack, y, num_classes, Cval, cw)
+        X_full = _build_features(prob_stack, feature_mode)
+        final_model = _fit_multinomial(X_full, y, Cval, cw)
+        n_features = X_full.shape[1]
+        if n_features > 2000:
+            print(
+                f"WARNING: feature_dim={n_features} is large for {N} samples. "
+                "Consider increasing C regularization or dropping a model."
+            )
 
     # ---------- persist ----------
     out_path = _resolve_under_launch_dir(str(cfg.stacking.out_path))
@@ -306,12 +430,16 @@ def main(cfg: DictConfig) -> None:
         "class_weight": cw,
         "cv_accuracy": cv_acc,
         "baseline_accuracy": base_acc,
+        "cv_seed": CV_SEED,
+        # Sweep results (None if not autoselected) for reproducibility & inspection.
+        "feature_mode_sweep": feature_mode_scores,
+        "C_sweep": C_scores,
     }
     joblib.dump(payload, out_path)
     print(f"\nSaved stacker: {out_path}")
     print(
-        f"  feature_mode={feature_mode}  num_models={M}  num_classes={num_classes}  "
-        f"cv_acc={cv_acc:.4f}  baseline_acc={base_acc:.4f}"
+        f"  feature_mode={feature_mode}  C={Cval}  num_models={M}  "
+        f"num_classes={num_classes}  cv_acc={cv_acc:.4f}  baseline_acc={base_acc:.4f}"
     )
 
 

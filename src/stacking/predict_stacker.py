@@ -16,13 +16,16 @@ Run from the repo root::
 The order of stacking.base_models MUST match the order used at fit time
 (except for the _val.npz / _test.npz suffix). The script hard-fails on
 mis-order or class_order mismatch — silently misaligning class indices is
-the single worst bug in stacking.
+the single worst bug in stacking. Feature_mode (including interaction
+modes) is read from the .joblib; pair ordering is guaranteed identical
+across fit and predict via the combinations(range(M), 2) contract.
 """
 
 from __future__ import annotations
 
 import csv
 import sys
+from itertools import combinations
 from pathlib import Path
 
 # Make src/ importable
@@ -63,13 +66,31 @@ def _base_stem(name: str) -> str:
     return n.rsplit(".", 1)[0]
 
 
+def _pair_products(prob_stack: np.ndarray) -> np.ndarray:
+    """Same pair ordering as fit_stacker._pair_products — combinations(range(M), 2)."""
+    N, M, C = prob_stack.shape
+    pairs = list(combinations(range(M), 2))
+    if not pairs:
+        return np.zeros((N, 0), dtype=prob_stack.dtype)
+    out = np.empty((N, len(pairs), C), dtype=prob_stack.dtype)
+    for k, (i, j) in enumerate(pairs):
+        out[:, k] = prob_stack[:, i] * prob_stack[:, j]
+    return out.reshape(N, len(pairs) * C)
+
+
 def _build_features(prob_stack: np.ndarray, mode: str) -> np.ndarray:
+    """Mirror of fit_stacker._build_features."""
+    N, M, C = prob_stack.shape
     if mode == "concat_probs":
-        N, M, C = prob_stack.shape
         return prob_stack.reshape(N, M * C)
     if mode == "concat_logits":
-        N, M, C = prob_stack.shape
         return np.log(prob_stack + 1e-9).reshape(N, M * C)
+    if mode == "interaction":
+        return np.concatenate([prob_stack.reshape(N, M * C), _pair_products(prob_stack)], axis=1)
+    if mode == "concat_logits_interaction":
+        return np.concatenate(
+            [np.log(prob_stack + 1e-9).reshape(N, M * C), _pair_products(prob_stack)], axis=1
+        )
     if mode == "per_class":
         return prob_stack
     raise ValueError(f"Unknown feature_mode {mode!r}")
@@ -154,29 +175,26 @@ def main(cfg: DictConfig) -> None:
     num_classes = int(ref_co.shape[0])
     M = len(caches)
     N = ref_ids.shape[0]
-    print(f"Stacking {M} test caches: N={N} clips, num_classes={num_classes}")
+    mode = payload["feature_mode"]
+    print(f"Stacking {M} test caches: N={N} clips, num_classes={num_classes}, feature_mode={mode}")
     for p in cache_paths:
         print(f"  - {p.name}")
 
     prob_stack = np.stack([c["probs"] for c in caches], axis=1)  # (N, M, C)
-    mode = payload["feature_mode"]
     model = payload["sklearn_model"]
 
-    if mode in ("concat_probs", "concat_logits"):
-        X = _build_features(prob_stack, mode)
-        proba = _multinomial_predict_proba(model, X, num_classes)
-    else:
+    if mode == "per_class":
         proba = _predict_per_class(model, prob_stack)
-        # per_class scores aren't a true distribution — normalize for the .npz
-        # so downstream re-ensembling sees a well-formed softmax-like row.
-        # Replace -inf with 0 before normalising; argmax behaviour unchanged.
         safe = np.where(np.isneginf(proba), 0.0, proba)
         row_sums = safe.sum(axis=1, keepdims=True)
         row_sums[row_sums <= 0] = 1.0
         proba = safe / row_sums
+    else:
+        X = _build_features(prob_stack, mode)
+        proba = _multinomial_predict_proba(model, X, num_classes)
 
     preds = proba.argmax(axis=1)
-    final_class = ref_co[preds]  # map model output index -> submission class
+    final_class = ref_co[preds]
 
     out_csv = _resolve_under_launch_dir(str(cfg.dataset.submission_output))
     out_csv.parent.mkdir(parents=True, exist_ok=True)
