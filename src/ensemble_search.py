@@ -102,7 +102,7 @@ def slsqp_refine(ps: list[np.ndarray], w0: np.ndarray, labels: np.ndarray | None
                    options={"maxiter": 200, "ftol": 1e-7, "disp": False})
     w = np.clip(res.x, 0.0, None)
     w = w / max(w.sum(), 1e-12)
-    return acc(weighted(ps, w)), w
+    return acc(weighted(ps, w), labels=y), w
 
 
 def honest_2fold(ps: list[np.ndarray], step: int, seed: int = 0):
@@ -178,7 +178,7 @@ def main() -> None:
         "best_single": {"name": best_single_name, "val_acc": best_single},
         "uniform":   {"weights": uni_w.tolist(),   "val_acc": uni_a},
         "honest_2fold": {"weights": h2_w.tolist(), "heldout_acc": h2_a},
-        "full_val_grid": {"weights": grid_w.tolist(), "val_acc": grid_a, "step": 40},
+        "grid_best": {"weights": grid_w.tolist(), "val_acc": grid_a, "step": 40},
         "slsqp_refine":  {"weights": slsqp_w.tolist(), "val_acc": slsqp_a},
     }
     out_path = OUT / "ensemble_3a3c4a4b_weights.json"

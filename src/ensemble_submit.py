@@ -72,6 +72,7 @@ def main() -> None:
     schemes = [
         ("uniform",      "ensemble_3a3c4a4b_tta1_uniform.csv"),
         ("honest_2fold", "ensemble_3a3c4a4b_tta1_2fold.csv"),
+        ("grid_best",    "ensemble_3a3c4a4b_tta1_gridbest.csv"),
         ("slsqp_refine", "ensemble_3a3c4a4b_tta1_slsqp.csv"),
     ]
     for key, fname in schemes:
