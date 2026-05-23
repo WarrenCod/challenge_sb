@@ -39,7 +39,13 @@ def _load_model(ckpt_path: Path, device: torch.device):
     raw: Dict[str, Any] = torch.load(ckpt_path, map_location=device)
     cfg = OmegaConf.create(raw["config"])
     model = build_model(cfg)
-    model.load_state_dict(raw["model_state_dict"])
+    # Aux heads (e.g. predict_next_cls_head) live in the ckpt but not the
+    # inference model; load non-strictly like evaluate.py / create_submission.py.
+    missing, unexpected = model.load_state_dict(raw["model_state_dict"], strict=False)
+    if missing:
+        print(f"  WARNING: {len(missing)} missing keys (e.g. {missing[:3]})", flush=True)
+    if unexpected:
+        print(f"  dropped {len(unexpected)} unexpected (aux) keys (e.g. {unexpected[:3]})", flush=True)
     model.to(device).eval()
     num_frames = int(raw.get("num_frames", cfg.dataset.num_frames))
     pretrained = bool(raw.get("pretrained", cfg.model.get("pretrained", False)))
