@@ -5,6 +5,7 @@ defaults:
   - model: cnn_baseline
   - data: default
   - train: default
+  - stacking: default                     # ensemble stacking config (src/stacking/)
   - experiment: baseline_from_scratch     # experiment cfg has the final say
 
 # Optional: where Hydra stores run outputs (checkpoints printed in train.py)
