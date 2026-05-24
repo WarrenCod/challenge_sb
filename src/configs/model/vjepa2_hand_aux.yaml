@@ -1,0 +1,26 @@
+# @package _global_
+# V-JEPA 2 ViT-L/16 + cached MediaPipe hand keypoint features (278 dim/clip)
+# fused into a 1088-dim representation before a single Linear head.
+#
+# The clip branch is identical to vjepa2_l_256_probe. The hand branch is a
+# tiny MLP (278 -> 128 -> 64) fed by the Parquet cache produced by
+# src/preprocessing/hand_features.py. Hand features are CPU-side and arrive
+# already detached — the MLP gets its own gradient signal, nothing leaks back
+# to MediaPipe.
+model:
+  name: vjepa2_hand_aux
+  num_classes: ${num_classes}
+  hf_id: facebook/vjepa2-vitl-fpc64-256
+  pretrained: true
+  image_size: 256
+  num_frames: 4
+  drop_path: 0.2
+  head_dropout: 0.1
+  probe_n_blocks: 2
+  probe_n_queries: 16
+  probe_n_heads: 16
+  probe_mlp_ratio: 4
+  hand_in_dim: 278          # MUST match preprocessing/hand_features.py FEATURE_DIM
+  hand_hidden_dim: 128
+  hand_out_dim: 64
+  hand_dropout: 0.2
