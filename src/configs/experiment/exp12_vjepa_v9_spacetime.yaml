@@ -1,0 +1,42 @@
+# @package _global_
+# exp12 (Track 1): V-JEPA v9 (causal) Stage-2 fine-tune.
+# Mirror of exp11_vjepa_v8_spacetime - same head, same recipe - but loads the
+# v9 encoder (causal: predict future-clip features from past-clip features).
+# Encoder is architecturally identical to v8's; only the pretraining objective
+# differs. Apples-to-apples vs exp11 (v8).
+#
+# Hard 20-ep gate: kill if val_acc < 0.20 by epoch 20 (same as exp11).
+defaults:
+  - override /model: vit_vjepa_spacetime_v9
+
+dataset:
+  num_frames: 4
+
+training:
+  batch_size: 16
+  lr: 5.0e-4
+  llrd: 0.70
+  epochs: 120
+  warmup_epochs: 8
+  weight_decay: 0.05
+  label_smoothing: 0.1
+  mixup_alpha: 0.2
+  strong_clip_aug: true
+  amp: true
+  amp_dtype: bf16
+  grad_clip: 1.0
+  ema: true
+  ema_decay: 0.9999
+  num_workers: 8
+  checkpoint_path: ${hydra:runtime.cwd}/checkpoints/exp12_vjepa_v9_spacetime.pt
+  device: cuda
+
+wandb:
+  enabled: true
+  run_name: exp12_vjepa_v9_spacetime
+  tags: [track1, stage2, vjepa, v9, causal, spacetime, joint-attn, regularized, ema]
+  notes: |
+    Stage-2 fine-tune of V-JEPA v9 (causal: future-clip feature prediction).
+    Loads checkpoints/vjepa_stage1_v9.pt. Identical recipe to exp11 (v8) so
+    any val-acc delta isolates the v9 vs v8 pretraining objective.
+    Target: real val >= 0.40; stretch >= 0.45.

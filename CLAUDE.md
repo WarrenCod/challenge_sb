@@ -116,22 +116,32 @@ tmux new -s vjepa_v9 "uv run python src/pretrain_vjepa_causal.py experiment=vjep
 # Optional: enable α aux head with weight 0.2
 #   uv run python src/pretrain_vjepa_causal.py experiment=vjepa_pretrain_v9_causal vjepa.aux_weight=0.2
 
-# --- 2. Probe gate ---------------------------------------------------------
-#   ep 30 ≥ 0.18 real val | ep 80 ≥ 0.28 | ep 150 ≥ 0.35
-uv run python src/evaluate.py training.checkpoint_path=checkpoints/vjepa_stage1_v9.pt
+# --- 2. Snapshot the encoder before Stage 2 -------------------------------
+# vjepa_stage1_v9.pt is rewritten every epoch by the live Stage-1 process,
+# so freeze a copy at a known epoch before launching Stage 2.
+cp checkpoints/vjepa_stage1_v9.pt checkpoints/vjepa_stage1_v9_snapshot.pt
 
-# --- 3. Stage 2: same exp11 head, just point to v9 ------------------------
-tmux new -s exp11_v9 "uv run python src/train.py experiment=exp11_vjepa_v8_spacetime model.stage1_ckpt=checkpoints/vjepa_stage1_v9.pt 2>&1 | tee exp11_v9.log"
+# --- 3. Stage 2: exp12 (v9-specific config; encoder path hardcoded) -------
+# Override the encoder path to point at the snapshot (otherwise the config
+# default tracks the live vjepa_stage1_v9.pt and changes under you).
+tmux new -s exp12_v9 "uv run python src/train.py experiment=exp12_vjepa_v9_spacetime model.spatial.checkpoint_path=checkpoints/vjepa_stage1_v9_snapshot.pt 2>&1 | tee exp12_v9.log"
+
+# Note: no probe-via-evaluate.py exists for a bare SSL encoder — evaluate.py
+# needs a classifier checkpoint (model_state_dict + config). The v9 gate is
+# Stage 2's val acc itself (target ≥ 0.40); the dedicated frozen-encoder
+# attn-pool probe (exp9_vjepa_probe_*) has no v9 variant yet.
 ```
 
-**Target metrics for v9:** Stage 1 probe ≥ 0.30. Stage 2 real val ≥ 0.40, stretch ≥ 0.45.
+**Target metrics for v9:** Stage 2 real val ≥ 0.40, stretch ≥ 0.45.
 
 ### Files added for v9
 
 - [src/dataset/vjepa_causal_dataset.py](src/dataset/vjepa_causal_dataset.py) — 2-clip sampler (past, future, label), shared aug across all 2T frames.
 - [src/models/vjepa_causal.py](src/models/vjepa_causal.py) — `CausalVJEPA` wrapper + `CausalPredictor` (decoder-style) + optional `aux_head`.
-- [src/pretrain_vjepa_causal.py](src/pretrain_vjepa_causal.py) — training entrypoint; same resume / wandb / EMA mechanics as `pretrain_vjepa.py`.
+- [src/pretrain_vjepa_causal.py](src/pretrain_vjepa_causal.py) — training entrypoint; same resume / wandb / EMA mechanics as `pretrain_vjepa.py`. Saves the latest target encoder every epoch (V-JEPA loss is non-stationary; "best loss" selects an undertrained early epoch).
 - [src/configs/experiment/vjepa_pretrain_v9_causal.yaml](src/configs/experiment/vjepa_pretrain_v9_causal.yaml) — hyperparameters with full rationale.
+- [src/configs/model/vit_vjepa_spacetime_v9.yaml](src/configs/model/vit_vjepa_spacetime_v9.yaml) — Stage-2 spatial+head config; encoder path points at `vjepa_stage1_v9.pt`.
+- [src/configs/experiment/exp12_vjepa_v9_spacetime.yaml](src/configs/experiment/exp12_vjepa_v9_spacetime.yaml) — Stage-2 fine-tune recipe (mirror of exp11, encoder swapped to v9).
 
 ### Low-risk follow-on tweaks (in priority order)
 

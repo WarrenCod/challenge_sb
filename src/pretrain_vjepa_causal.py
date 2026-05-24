@@ -179,17 +179,12 @@ def main(cfg: DictConfig) -> None:
     last_path = ckpt_path.with_name(ckpt_path.stem + "_last" + ckpt_path.suffix)
 
     max_nonfinite_streak = int(cfg.training.get("max_nonfinite_streak", 50))
-    es_patience = int(cfg.training.get("early_stop_patience", 25))
-    es_min_delta = float(cfg.training.get("early_stop_min_delta", 1.0e-4))
-    es_min_epochs = int(cfg.training.get("early_stop_min_epochs", 60))
 
     init_wandb(cfg, default_run_name=ckpt_path.stem)
 
     # --- resume ---
     cfg_hash = make_resume_hash(cfg, keys=("dataset", "training", "vjepa"))
     start_epoch = 0
-    best_loss = float("inf")
-    epochs_since_improve = 0
     resume_enabled = bool(cfg.training.get("resume", True))
     if resume_enabled and last_path.exists():
         print(f"[causal] found resume file: {last_path}")
@@ -208,14 +203,9 @@ def main(cfg: DictConfig) -> None:
         if "aux_head" in state and model.aux_head is not None:
             model.aux_head.load_state_dict(state["aux_head"])
         start_epoch = int(state["epoch"])
-        best_loss = float(state.get("best_loss", float("inf")))
-        epochs_since_improve = int(state.get("epochs_since_improve", 0))
         if "rng" in state:
             restore_rng_state(state["rng"])
-        print(
-            f"[causal] resuming from epoch {start_epoch + 1}/{epochs} "
-            f"(best_loss={best_loss:.4f}, no_improve={epochs_since_improve})"
-        )
+        print(f"[causal] resuming from epoch {start_epoch + 1}/{epochs}")
     elif not resume_enabled and last_path.exists():
         print(f"[causal] training.resume=false → ignoring {last_path}")
 
@@ -290,18 +280,10 @@ def main(cfg: DictConfig) -> None:
         avg_tgt = running["tgt_std"] / max(1, seen) if seen > 0 else float("nan")
         loss_finite = bool(np.isfinite(avg_loss))
 
-        improved = loss_finite and (avg_loss < best_loss - es_min_delta)
-        if improved:
-            best_loss = avg_loss
-            epochs_since_improve = 0
-        else:
-            epochs_since_improve += 1
-
         print(
             f"Epoch {epoch + 1}/{epochs} | loss {avg_loss:.4f} "
             f"(L_jepa {avg_loss_jepa:.4f}, L_pix {avg_loss_pix:.4f}, L_aux {avg_loss_aux:.4f}) "
             f"| cos {avg_cos:.4f} | tgt_std {avg_tgt:.4f} | {dt:.2f} min "
-            f"| best {best_loss:.4f} (no_improve={epochs_since_improve}) "
             f"| nonfinite {nonfinite_this_epoch}"
         )
         wandb_log(
@@ -315,7 +297,6 @@ def main(cfg: DictConfig) -> None:
                 "causal/lr": optimizer.param_groups[0]["lr"],
                 "causal/ema_momentum": float(momentum_sched[(epoch + 1) * n_iter - 1]),
                 "causal/epoch_minutes": dt,
-                "causal/best_loss": best_loss,
                 "causal/nonfinite_steps": nonfinite_this_epoch,
                 "epoch": epoch + 1,
             },
@@ -333,16 +314,15 @@ def main(cfg: DictConfig) -> None:
                 "config": OmegaConf.to_container(cfg, resolve=True),
                 "rng": capture_rng_state(),
                 "vjepa_train_loss": avg_loss,
-                "best_loss": best_loss,
-                "epochs_since_improve": epochs_since_improve,
             }
             if model.aux_head is not None:
                 snapshot["aux_head"] = model.aux_head.state_dict()
             atomic_torch_save(snapshot, last_path)
-        else:
-            print(f"  Skipping {last_path.name} update (non-finite epoch loss).")
 
-        if improved:
+            # Always export the latest target encoder. The causal V-JEPA loss is
+            # non-stationary (the EMA target hardens and tgt_std grows as the
+            # encoder learns), so "best loss" selects an undertrained early epoch.
+            # The most-trained encoder is the right one for the probe / Stage 2.
             atomic_torch_save(
                 {
                     "encoder_state_dict": model.target_encoder.encoder_state_dict(),
@@ -352,19 +332,14 @@ def main(cfg: DictConfig) -> None:
                 },
                 ckpt_path,
             )
-            print(f"  New best loss {avg_loss:.4f} → saved target encoder to {ckpt_path}")
-
-        if (epoch + 1) >= es_min_epochs and epochs_since_improve >= es_patience:
-            print(
-                f"Early stop at epoch {epoch + 1}: no improvement > {es_min_delta:g} "
-                f"for {epochs_since_improve} epochs (best={best_loss:.4f})."
-            )
-            break
+            print(f"  Epoch {epoch + 1} → saved target encoder to {ckpt_path}")
+        else:
+            print("  Skipping checkpoint update (non-finite epoch loss).")
 
     if avg_loss is None:
         print(f"Nothing to do: resume position ({start_epoch}) is already at epochs ({epochs}).")
     else:
-        print(f"Done. Best causal V-JEPA loss: {best_loss:.4f} | last epoch loss: {avg_loss:.4f}")
+        print(f"Done. Last epoch causal V-JEPA loss: {avg_loss:.4f}")
     finish_wandb()
 
 
