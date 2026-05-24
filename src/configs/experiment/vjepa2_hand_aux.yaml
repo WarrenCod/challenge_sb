@@ -1,0 +1,56 @@
+# @package _global_
+# Track-2: V-JEPA 2 + cached MediaPipe hand features fused before the head.
+#
+# Hyperparam deltas vs vjepa2_l_256_probe.yaml:
+#   - epochs: 30 (matches the rest of the V-JEPA stack)
+#   - lr 3e-4 -> 2e-4: the head is larger (1088 -> 33) and there's a fresh
+#     MLP being trained from scratch — slightly gentler warmup keeps it stable.
+#   - checkpoint_path -> best_vjepa2_hand_aux.pt
+#   - hand_cache: where to find the Parquet cache. Run
+#       python src/preprocessing/hand_features.py dataset.split=train
+#       python src/preprocessing/hand_features.py dataset.split=val
+#       python src/preprocessing/hand_features.py dataset.split=test
+#     BEFORE this experiment. Training raises FileNotFoundError if absent.
+#
+# Augmentation: HFlip is OFF. The hand cache was extracted on un-flipped frames
+# (keypoint coords are absolute in image space) — flipping the video would
+# invalidate them. The single permitted HFlip variant (label-swap pair 18<->19)
+# is incompatible with this model; do NOT enable it here.
+defaults:
+  - override /model: vjepa2_hand_aux
+
+dataset:
+  num_frames: 4
+  hand_cache_dir: ${hydra:runtime.cwd}/cache/hand_features
+  hand_cache_train: ${dataset.hand_cache_dir}/train.parquet
+  hand_cache_val: ${dataset.hand_cache_dir}/val.parquet
+  hand_cache_test: ${dataset.hand_cache_dir}/test.parquet
+  # Set true at preprocessing time only; ignored by train.py.
+  force_recompute: false
+
+training:
+  optimizer: adamw
+  batch_size: 8
+  num_workers: 8
+  lr: 2e-4
+  llrd: 0.85
+  head_lr_mult: 5.0
+  epochs: 30
+  weight_decay: 0.1
+  warmup_epochs: 6
+  grad_clip: 1.0
+  amp: true
+  mixup_alpha: 0.0          # mixup would mix hand features too — disabled for v1
+  label_smoothing: 0.1
+  strong_clip_aug: true     # photometric only; do not enable HFlip
+  ema_decay: 0.9995
+  num_aux_frames: 0
+  aux_weight: 0.0
+  checkpoint_path: ${hydra:runtime.cwd}/best_vjepa2_hand_aux.pt
+  device: cuda
+
+wandb:
+  enabled: true
+  project: csc43m04ep
+  run_name: vjepa2-hand-aux-v1
+  tags: [track2, vjepa2, hand_features, mediapipe, external_val]
