@@ -1,0 +1,12 @@
+# @package _global_
+# No augmentation: ToTensor + Normalize only. Useful for ablations and for
+# val/eval transform pipelines.
+augmentation:
+  preset: none
+  hflip_prob: 0.0
+  hflip_pairs: []
+  strength_start: 0.0
+  strength_peak: 0.0
+  strength_end: 0.0
+  warmup_frac: 0.0
+  cooldown_frac: 0.0

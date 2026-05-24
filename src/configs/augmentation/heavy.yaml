@@ -1,0 +1,22 @@
+# @package _global_
+# Heavy augmentation preset: Tier 1 (RandomResizedCrop + ColorJitter) +
+# Tier 2 (RandAugment + RandomErasing), all consistent across frames in a clip.
+# Tier 3 (label-aware HFlip) is opt-in via training.hflip_prob > 0.
+augmentation:
+  preset: heavy
+
+  # Tier 3 — the ONLY horizontal flip permitted. Off by default; enable per-run.
+  # When enabled, the flip fires only on clips whose label is in a configured
+  # symmetric pair, and the label is swapped to its partner.
+  hflip_prob: 0.0
+  hflip_pairs:
+    - [18, 19]
+
+  # Strength schedule over epochs: linear warmup from start to peak over
+  # warmup_frac of training, then linear cool-down to end. Strength scales
+  # Tier 1/2 magnitudes; Tier 3 is gated by hflip_prob only.
+  strength_start: 0.0
+  strength_peak: 1.0
+  strength_end: 0.5
+  warmup_frac: 0.1
+  cooldown_frac: 0.5

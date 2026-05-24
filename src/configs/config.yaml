@@ -5,6 +5,7 @@ defaults:
   - model: cnn_baseline
   - data: default
   - train: default
+  - augmentation: light                   # video augmentation preset (light|heavy|none)
   - stacking: default                     # ensemble stacking config (src/stacking/)
   - experiment: baseline_from_scratch     # experiment cfg has the final say
 
