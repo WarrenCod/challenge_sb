@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import hydra
 import torch
@@ -27,7 +27,9 @@ from torch.amp import GradScaler, autocast
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
+from dataset.augmentations import LabelAwareClipPipeline, build_pipeline
 from dataset.video_dataset import VideoFrameDataset, collect_video_samples
+from dataset.video_dataset_label_aware import LabelAwareVideoFrameDataset
 from dataset.video_dataset_with_hand import VideoFrameDatasetWithHand
 from dataset.video_dataset_with_vmae_cache import VideoFrameDatasetWithVmaeCache
 from models.cmt import CMT
@@ -315,6 +317,38 @@ def _unpack_batch(batch, extras_names):
     return video, extras, labels
 
 
+def _symmetric_pair_aux_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    pairs: List[Tuple[int, int]],
+) -> torch.Tensor:
+    """Encourage the model to assign comparable probabilities to a class and its
+    symmetric partner, so that the flip-and-swap augmentation is consistent
+    with the model's view of those classes.
+
+    For each (a, b) pair, compute |log p(a|x) - log p(b|x)| averaged over the
+    samples in the batch whose label is a or b. Returns a single scalar
+    (mean across pairs; 0 if no in-batch samples for any pair).
+
+    The weight is capped at 0.15 in the training loop (project hard rule).
+    """
+    if not pairs or labels.numel() == 0:
+        return logits.new_zeros(())
+    logp = torch.log_softmax(logits, dim=-1)
+    total = logits.new_zeros(())
+    n_pairs = 0
+    for a, b in pairs:
+        mask = (labels == a) | (labels == b)
+        if mask.sum() == 0:
+            continue
+        diff = (logp[mask, a] - logp[mask, b]).abs().mean()
+        total = total + diff
+        n_pairs += 1
+    if n_pairs == 0:
+        return logits.new_zeros(())
+    return total / float(n_pairs)
+
+
 def train_one_epoch(
     model: nn.Module,
     data_loader: DataLoader,
@@ -327,6 +361,10 @@ def train_one_epoch(
     grad_clip: float = 0.0,
     epoch_label: str = "",
     mixup_alpha: float = 0.0,
+    cutmix_alpha: float = 0.0,
+    p_cutmix: float = 0.5,
+    sym_pair_aux_weight: float = 0.0,
+    sym_pairs: Optional[List[Tuple[int, int]]] = None,
     ema: Optional[ModelEMA] = None,
     aux_weight: float = 0.0,
     aux_weights_dict: Optional[Dict[str, float]] = None,
@@ -354,6 +392,14 @@ def train_one_epoch(
     # ``needs_extras = ("name1", "name2", ...)``; the loop forwards them as kwargs.
     extras_names = tuple(getattr(model, "needs_extras", ()) or ())
 
+    # Hard project rule: any new aux loss is capped at weight 0.15 to prevent the
+    # past failure mode where a 0.5-weighted aux dominated CE early in training.
+    SYM_PAIR_AUX_CAP = 0.15
+    sym_pair_w = max(0.0, min(SYM_PAIR_AUX_CAP, float(sym_pair_aux_weight)))
+    sym_pairs = sym_pairs or []
+
+    from dataset.augmentations import select_mixed_batch  # local import to avoid cycle
+
     bar = tqdm(data_loader, desc=f"{epoch_label} train", leave=False, dynamic_ncols=True)
     for batch in bar:
         video_batch, extras, labels = _unpack_batch(batch, extras_names)
@@ -362,16 +408,20 @@ def train_one_epoch(
         labels = labels.to(device, non_blocking=True)
         extras = {k: v.to(device, non_blocking=True) for k, v in extras.items()}
 
-        if mixup_alpha > 0:
-            # Mixup over extras isn't generally meaningful (e.g. atan2 of a
-            # mixed direction is nonsense); current models that consume extras
-            # set mixup_alpha=0 in their experiment config. Guard here too.
+        if mixup_alpha > 0 or cutmix_alpha > 0:
+            # Mixup/cutmix over extras isn't generally meaningful (e.g. atan2 of
+            # a mixed direction is nonsense); current models that consume extras
+            # set both alphas to 0 in their experiment config. Guard here too.
             if extras_names:
                 raise RuntimeError(
-                    "mixup_alpha > 0 is not supported with models that use "
-                    f"extras={extras_names}; set training.mixup_alpha=0."
+                    "mixup/cutmix is not supported with models that use "
+                    f"extras={extras_names}; set training.mixup_alpha=0 and "
+                    "training.cutmix_alpha=0."
                 )
-            video_batch, (y_a, y_b, lam) = mixup_batch(video_batch, labels, mixup_alpha)
+            video_batch, (y_a, y_b, lam) = select_mixed_batch(
+                video_batch, labels,
+                mixup_alpha=mixup_alpha, cutmix_alpha=cutmix_alpha, p_cutmix=p_cutmix,
+            )
         else:
             y_a, y_b, lam = labels, labels, 1.0
 
@@ -388,6 +438,8 @@ def train_one_epoch(
                 logits, aux_loss = _split_logits(_forward())
                 ce = lam * loss_fn(logits, y_a) + (1.0 - lam) * loss_fn(logits, y_b)
                 loss, aux_applied = _apply_aux(ce, aux_loss, aux_weight, aux_weights_dict)
+                if sym_pair_w > 0:
+                    loss = loss + sym_pair_w * _symmetric_pair_aux_loss(logits, labels, sym_pairs)
             scaler.scale(loss).backward()
             if grad_clip > 0:
                 scaler.unscale_(optimizer)
@@ -401,6 +453,8 @@ def train_one_epoch(
             logits, aux_loss = _split_logits(_forward())
             ce = lam * loss_fn(logits, y_a) + (1.0 - lam) * loss_fn(logits, y_b)
             loss, aux_applied = _apply_aux(ce, aux_loss, aux_weight, aux_weights_dict)
+            if sym_pair_w > 0:
+                loss = loss + sym_pair_w * _symmetric_pair_aux_loss(logits, labels, sym_pairs)
             loss.backward()
             if grad_clip > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
@@ -543,27 +597,63 @@ def main(cfg: DictConfig) -> None:
         is_training=False, use_imagenet_norm=use_imagenet_norm, image_size=input_image_size,
     )
 
-    # Strong clip-aware augmentation (RandomResizedCrop + ColorJitter + RandAugment +
-    # RandomErasing, all consistent across frames). Used when training a temporal model
-    # like TSM where per-frame independent crops would scramble the motion signal.
-    use_strong_aug = bool(cfg.training.get("strong_clip_aug", False))
     # Aux supervision (e.g. vjepa2_anticipator with future-frame regression):
     # train dataset returns num_frames + num_aux_frames frames; val/test always 0.
     num_aux_frames = int(cfg.training.get("num_aux_frames", 0))
-    # Probe the model class to learn what extras the dataset must yield. Models
-    # opt in via the `needs_extras` class attribute; each variant maps to its
-    # own dataset wrapper.
+    # Build the train clip pipeline from the augmentation preset. The pipeline
+    # is constructed once per epoch in the training loop so the strength
+    # schedule can adjust it; here we just compute the initial strength for
+    # epoch 0 to seed the first dataset/loader pair.
+    aug_cfg = cfg.get("augmentation", {})
+    aug_preset = str(aug_cfg.get("preset", "light"))
+    hflip_prob = float(aug_cfg.get("hflip_prob", 0.0))
+    hflip_pairs = list(aug_cfg.get("hflip_pairs", []) or [])
+
+    def _epoch_aug_strength(epoch_idx: int, total_epochs: int) -> float:
+        # Linear: warmup from start -> peak over warmup_frac, then linear
+        # cool-down from peak -> end over the last cooldown_frac.
+        s_start = float(aug_cfg.get("strength_start", 1.0))
+        s_peak = float(aug_cfg.get("strength_peak", 1.0))
+        s_end = float(aug_cfg.get("strength_end", 1.0))
+        wf = max(0.0, float(aug_cfg.get("warmup_frac", 0.0)))
+        cf = max(0.0, float(aug_cfg.get("cooldown_frac", 0.0)))
+        frac = (epoch_idx + 0.5) / max(total_epochs, 1)
+        if frac <= wf and wf > 0:
+            return s_start + (s_peak - s_start) * (frac / wf)
+        if frac >= 1.0 - cf and cf > 0:
+            t = (frac - (1.0 - cf)) / cf
+            return s_peak + (s_end - s_peak) * t
+        return s_peak
+
+    def _build_train_clip_transform(strength: float):
+        return build_pipeline(
+            preset=aug_preset,
+            image_size=input_image_size,
+            use_imagenet_norm=use_imagenet_norm,
+            hflip_pairs=hflip_pairs if hflip_prob > 0 else None,
+            hflip_prob=hflip_prob,
+            aug_strength=strength,
+        )
+
+    # Models opt into non-video inputs via their `needs_extras` class attribute.
     extras_names_planned = ()
     if cfg.model.name == "vjepa2_hand_aux":
         extras_names_planned = VJepa2HandAuxClassifier.needs_extras
     elif cfg.model.name == "vjepa2_vmae_future":
         extras_names_planned = VJepa2VmaeFutureClassifier.needs_extras
 
-    def _make_dataset(root, samples, transform=None, clip_transform=None, aux_frames=0):
+    if extras_names_planned and hflip_prob > 0:
+        raise RuntimeError(
+            f"Model {cfg.model.name!r} consumes cached extras ({extras_names_planned}) "
+            "that are extracted on un-flipped frames; augmentation.hflip_prob must be 0 "
+            "for this model."
+        )
+
+    def _make_dataset(root, samples, clip_transform=None, aux_frames=0):
+        is_label_aware = isinstance(clip_transform, LabelAwareClipPipeline)
         kwargs = dict(
             root_dir=root,
             num_frames=int(cfg.dataset.num_frames),
-            transform=transform,
             clip_transform=clip_transform,
             sample_list=samples,
             num_aux_frames=aux_frames,
@@ -583,22 +673,25 @@ def main(cfg: DictConfig) -> None:
                     / f"{split_key}.parquet"
                 )
             return VideoFrameDatasetWithVmaeCache(vmae_cache_path=cache_path, **kwargs)
+        if is_label_aware:
+            return LabelAwareVideoFrameDataset(**kwargs)
         return VideoFrameDataset(**kwargs)
 
-    if use_strong_aug:
-        train_clip_transform = build_strong_clip_transform(
-            image_size=input_image_size, use_imagenet_norm=use_imagenet_norm
-        )
-        train_dataset = _make_dataset(
-            train_dir, train_samples,
-            clip_transform=train_clip_transform, aux_frames=num_aux_frames,
-        )
-    else:
-        train_dataset = _make_dataset(
-            train_dir, train_samples,
-            transform=train_transform, aux_frames=num_aux_frames,
-        )
-    val_dataset = _make_dataset(val_root_dir, val_samples, transform=eval_transform)
+    train_clip_transform = _build_train_clip_transform(
+        float(aug_cfg.get("strength_start", 1.0))
+    )
+    train_dataset = _make_dataset(
+        train_dir, train_samples, clip_transform=train_clip_transform, aux_frames=num_aux_frames,
+    )
+    val_clip_transform = build_pipeline(
+        preset="none",
+        image_size=input_image_size,
+        use_imagenet_norm=use_imagenet_norm,
+        hflip_pairs=None,
+        hflip_prob=0.0,
+        aug_strength=0.0,
+    )
+    val_dataset = _make_dataset(val_root_dir, val_samples, clip_transform=val_clip_transform)
 
     train_loader = DataLoader(
         train_dataset,
@@ -714,6 +807,8 @@ def main(cfg: DictConfig) -> None:
         print(f"[train] training.resume=false → ignoring {last_path}")
 
     mixup_alpha = float(cfg.training.get("mixup_alpha", 0.0))
+    cutmix_alpha = float(cfg.training.get("cutmix_alpha", 0.0))
+    p_cutmix = float(cfg.training.get("p_cutmix", 0.5))
 
     aux_weight = float(cfg.training.get("aux_weight", 0.0))
     # Dict-style aux weights (new style, used by models returning aux_loss dicts).
@@ -728,8 +823,16 @@ def main(cfg: DictConfig) -> None:
                 print(f"[train] aux_weights.{k}={w} exceeds project cap 0.15; clamping.")
                 w = 0.15
             aux_weights_dict[k] = w
+    sym_pair_aux_weight = float(cfg.training.get("sym_pair_aux_weight", 0.0))
+    sym_pairs_raw = list(aug_cfg.get("hflip_pairs", []) or [])
+    sym_pairs_for_loss = [tuple(int(x) for x in p) for p in sym_pairs_raw]
     for epoch in range(start_epoch, int(cfg.training.epochs)):
         label = f"[{epoch + 1}/{cfg.training.epochs}]"
+        # Per-epoch augmentation strength schedule — rebuild the train dataset's
+        # clip pipeline (cheap; the dataset just holds a reference). val is
+        # untouched.
+        epoch_strength = _epoch_aug_strength(epoch, int(cfg.training.epochs))
+        train_dataset.clip_transform = _build_train_clip_transform(epoch_strength)
         train_loss, train_ce, train_aux, train_acc = train_one_epoch(
             model,
             train_loader,
@@ -742,14 +845,29 @@ def main(cfg: DictConfig) -> None:
             grad_clip=grad_clip,
             epoch_label=label,
             mixup_alpha=mixup_alpha,
+            cutmix_alpha=cutmix_alpha,
+            p_cutmix=p_cutmix,
+            sym_pair_aux_weight=sym_pair_aux_weight,
+            sym_pairs=sym_pairs_for_loss,
             ema=ema,
             aux_weight=aux_weight,
             aux_weights_dict=aux_weights_dict,
         )
-        eval_model = ema.module if ema is not None else model
+        # Selection rule: ALWAYS evaluate the raw model on val. EMA weights are
+        # for inference only — never used for checkpoint selection. (Past runs
+        # showed EMA giving optimistic early-epoch val that didn't track the
+        # raw model's true generalisation.) We *also* evaluate EMA, but only
+        # to log a parallel diagnostic and persist a separate ema.pt.
         val_loss, val_acc = evaluate_epoch(
-            eval_model, val_loader, loss_fn, device, amp=amp_enabled, epoch_label=label
+            model, val_loader, loss_fn, device, amp=amp_enabled, epoch_label=label
         )
+        val_loss_ema = None
+        val_acc_ema = None
+        if ema is not None:
+            val_loss_ema, val_acc_ema = evaluate_epoch(
+                ema.module, val_loader, loss_fn, device, amp=amp_enabled,
+                epoch_label=label + "(ema)",
+            )
 
         aux_summary = f" aux {train_aux:.4f}" if train_aux > 0.0 else ""
         print(
@@ -769,6 +887,9 @@ def main(cfg: DictConfig) -> None:
         }
         if train_aux > 0.0:
             log_payload["train/aux_loss"] = train_aux
+        if val_acc_ema is not None:
+            log_payload["val/loss_ema"] = val_loss_ema
+            log_payload["val/acc_ema"] = val_acc_ema
         wandb_log(
             log_payload,
             step=epoch + 1,
@@ -777,9 +898,9 @@ def main(cfg: DictConfig) -> None:
         if val_acc > best_val_accuracy:
             best_val_accuracy = val_acc
             payload: Dict[str, Any] = {
-                "model_state_dict": (
-                    ema.module.state_dict() if ema is not None else model.state_dict()
-                ),
+                # RAW model weights — selection is by raw val acc, so the
+                # serialized state must match what we evaluated.
+                "model_state_dict": model.state_dict(),
                 "model_name": cfg.model.name,
                 "num_classes": int(cfg.model.num_classes),
                 "pretrained": use_imagenet_norm,
@@ -796,6 +917,20 @@ def main(cfg: DictConfig) -> None:
             print(
                 f"  Saved new best model to {checkpoint_path} (val acc={val_acc:.4f})"
             )
+            # EMA weights are persisted separately (for inference TTA), keyed
+            # to the same selection epoch but never used for selection itself.
+            if ema is not None:
+                ema_path = checkpoint_path.with_name(
+                    checkpoint_path.stem + "_ema" + checkpoint_path.suffix
+                )
+                ema_payload = dict(payload)
+                ema_payload["model_state_dict"] = ema.module.state_dict()
+                ema_payload["val_accuracy_ema"] = val_acc_ema
+                atomic_torch_save(ema_payload, ema_path)
+                print(
+                    f"  Saved EMA snapshot to {ema_path} (val acc[ema]={val_acc_ema:.4f}, "
+                    f"raw acc {val_acc:.4f} was the selection signal)"
+                )
 
         # Per-epoch resumable snapshot (full state, atomic, overwritten).
         atomic_torch_save(

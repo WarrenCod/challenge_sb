@@ -1,0 +1,14 @@
+# @package _global_
+# Light augmentation preset: Tier 1 only, gentle (small crop range, mild jitter).
+# No RandAugment, no RandomErasing. Sane default for V-JEPA fine-tuning where
+# strong augmentation can interfere with the pre-trained representation.
+augmentation:
+  preset: light
+  hflip_prob: 0.0
+  hflip_pairs:
+    - [18, 19]
+  strength_start: 0.5
+  strength_peak: 1.0
+  strength_end: 0.5
+  warmup_frac: 0.05
+  cooldown_frac: 0.5
