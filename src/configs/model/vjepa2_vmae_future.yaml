@@ -1,0 +1,25 @@
+# @package _global_
+# V-JEPA 2 ViT-L/16 + cached VideoMAE future tokens fused inside the AttnProbe.
+#
+# The clip side uses the same V-JEPA 2 backbone + AttnProbe as
+# vjepa2_l_256_probe. The future-token side reads a Parquet cache emitted by
+# src/preprocessing/vmae_future_cache.py (frozen VideoMAE-large over 16 frames,
+# adaptive-avg-pooled spatially to 4x4, last 6 temporal slices kept -> 96
+# tokens x 1024 dim per clip).
+model:
+  name: vjepa2_vmae_future
+  num_classes: ${num_classes}
+  hf_id: facebook/vjepa2-vitl-fpc64-256
+  pretrained: true
+  image_size: 256
+  num_frames: 4
+  drop_path: 0.2
+  head_dropout: 0.1
+  probe_n_blocks: 2
+  probe_n_queries: 16
+  probe_n_heads: 16
+  probe_mlp_ratio: 4
+  vmae_n_tokens: 96        # MUST match vmae_future_cache n_tokens metadata
+  vmae_token_dim: 1024     # MUST match vmae_future_cache token_dim metadata
+  adapter_hidden: 1024
+  adapter_dropout: 0.1

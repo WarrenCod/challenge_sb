@@ -29,6 +29,7 @@ from tqdm.auto import tqdm
 
 from dataset.video_dataset import VideoFrameDataset, collect_video_samples
 from dataset.video_dataset_with_hand import VideoFrameDatasetWithHand
+from dataset.video_dataset_with_vmae_cache import VideoFrameDatasetWithVmaeCache
 from models.cmt import CMT
 from models.cnn_baseline import CNNBaseline
 from models.cnn_lstm import CNNLSTM
@@ -40,6 +41,7 @@ from models.vjepa2_forecast import VJepa2ForecastClassifier
 from models.vjepa2_hand_aux import VJepa2HandAuxClassifier
 from models.vjepa2_probe import VJepa2ProbeClassifier
 from models.vjepa2_static_specialist import VJepa2StaticSpecialistClassifier
+from models.vjepa2_vmae_future import VJepa2VmaeFutureClassifier
 from models.vjepa2_completion_aux import VJepa2CompletionAuxClassifier
 
 from losses import build_loss
@@ -193,6 +195,24 @@ def build_model(cfg: DictConfig) -> nn.Module:
             hand_out_dim=int(cfg.model.get("hand_out_dim", 64)),
             hand_dropout=float(cfg.model.get("hand_dropout", 0.2)),
         )
+    if name == "vjepa2_vmae_future":
+        return VJepa2VmaeFutureClassifier(
+            num_classes=num_classes,
+            hf_id=str(cfg.model.get("hf_id", "facebook/vjepa2-vitl-fpc64-256")),
+            pretrained=bool(cfg.model.pretrained),
+            num_frames=int(cfg.dataset.num_frames),
+            image_size=int(cfg.model.get("image_size", 256)),
+            drop_path=float(cfg.model.get("drop_path", 0.2)),
+            head_dropout=float(cfg.model.get("head_dropout", 0.1)),
+            probe_n_blocks=int(cfg.model.get("probe_n_blocks", 2)),
+            probe_n_queries=int(cfg.model.get("probe_n_queries", 16)),
+            probe_n_heads=int(cfg.model.get("probe_n_heads", 16)),
+            probe_mlp_ratio=int(cfg.model.get("probe_mlp_ratio", 4)),
+            vmae_n_tokens=int(cfg.model.get("vmae_n_tokens", 96)),
+            vmae_token_dim=int(cfg.model.get("vmae_token_dim", 1024)),
+            adapter_hidden=int(cfg.model.get("adapter_hidden", 1024)),
+            adapter_dropout=float(cfg.model.get("adapter_dropout", 0.1)),
+        )
     if name == "cmt":
         return CMT(
             num_classes=num_classes,
@@ -276,10 +296,9 @@ def _unpack_batch(batch, extras_names):
     """Split a dataset batch into (video, extras_dict, labels).
 
     The base ``VideoFrameDataset`` yields ``(video, label)``. Extras-aware
-    subclasses (e.g. ``VideoFrameDatasetWithHand``) insert one tensor per
-    name in ``extras_names`` between the video and the label, in order. We
-    don't trust positional collation alone, so the caller passes the model's
-    declared ``needs_extras`` tuple and we map by length.
+    subclasses (e.g. ``VideoFrameDatasetWithHand``, ``VideoFrameDatasetWithVmaeCache``)
+    insert one tensor per name in ``extras_names`` between the video and the
+    label, in declared order.
     """
     if not extras_names:
         video, labels = batch
@@ -531,12 +550,14 @@ def main(cfg: DictConfig) -> None:
     # Aux supervision (e.g. vjepa2_anticipator with future-frame regression):
     # train dataset returns num_frames + num_aux_frames frames; val/test always 0.
     num_aux_frames = int(cfg.training.get("num_aux_frames", 0))
-    # Probe the model class lazily (without instantiating it yet) to learn what
-    # extras the dataset must yield. Models opt in via the `needs_extras` class
-    # attribute. Only "hand" is implemented today.
+    # Probe the model class to learn what extras the dataset must yield. Models
+    # opt in via the `needs_extras` class attribute; each variant maps to its
+    # own dataset wrapper.
     extras_names_planned = ()
     if cfg.model.name == "vjepa2_hand_aux":
         extras_names_planned = VJepa2HandAuxClassifier.needs_extras
+    elif cfg.model.name == "vjepa2_vmae_future":
+        extras_names_planned = VJepa2VmaeFutureClassifier.needs_extras
 
     def _make_dataset(root, samples, transform=None, clip_transform=None, aux_frames=0):
         kwargs = dict(
@@ -553,6 +574,15 @@ def main(cfg: DictConfig) -> None:
             if cache_path is None:
                 cache_path = Path(cfg.dataset.get("hand_cache_dir", "cache/hand_features")) / f"{split_key}.parquet"
             return VideoFrameDatasetWithHand(hand_cache_path=cache_path, **kwargs)
+        if extras_names_planned == ("vmae_future",):
+            split_key = "train" if root == train_dir else "val"
+            cache_path = cfg.dataset.get(f"vmae_cache_{split_key}")
+            if cache_path is None:
+                cache_path = (
+                    Path(cfg.dataset.get("vmae_cache_dir", "cache/vmae_future"))
+                    / f"{split_key}.parquet"
+                )
+            return VideoFrameDatasetWithVmaeCache(vmae_cache_path=cache_path, **kwargs)
         return VideoFrameDataset(**kwargs)
 
     if use_strong_aug:

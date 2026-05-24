@@ -18,7 +18,7 @@ dependencies = [
     "scikit-learn>=1.3,<2",   # logistic-regression stacker (src/stacking/)
     "joblib>=1.3,<2",         # stacker .joblib persistence
     "mediapipe>=0.10,<0.11",  # hand keypoint extraction (preprocessing/hand_features.py)
-    "pyarrow>=14",            # Parquet I/O for hand feature cache
+    "pyarrow>=14",            # Parquet I/O for cached feature bags (hand, vmae_future, ...)
 ]
 
 [tool.uv]

@@ -1,0 +1,54 @@
+# @package _global_
+# Track-2: V-JEPA 2 attentive probe + cached VideoMAE future tokens.
+#
+# Requires running src/preprocessing/vmae_future_cache.py for {train,val,test}
+# BEFORE training. The cache is GPU-friendly (4-clip batches) but slow on the
+# train split (~40k clips); plan ~1-2h on an A5000.
+defaults:
+  - override /model: vjepa2_vmae_future
+
+dataset:
+  num_frames: 4
+  vmae_cache_dir: ${hydra:runtime.cwd}/cache/vmae_future
+  vmae_cache_train: ${dataset.vmae_cache_dir}/train.parquet
+  vmae_cache_val: ${dataset.vmae_cache_dir}/val.parquet
+  vmae_cache_test: ${dataset.vmae_cache_dir}/test.parquet
+  force_recompute: false
+
+# Preprocessing-time knobs (used only by vmae_future_cache.py).
+vmae_cache:
+  hf_id: MCG-NJU/videomae-large
+  num_frames: 16
+  image_size: 224
+  spatial_pool: 4
+  n_future_temporal: 6
+  batch_size: 4
+  num_workers: 4
+  cache_dir: ${dataset.vmae_cache_dir}
+
+training:
+  optimizer: adamw
+  batch_size: 8
+  num_workers: 8
+  lr: 2e-4
+  llrd: 0.85
+  head_lr_mult: 5.0
+  epochs: 30
+  weight_decay: 0.1
+  warmup_epochs: 6
+  grad_clip: 1.0
+  amp: true
+  mixup_alpha: 0.0          # extras don't mix meaningfully under linear interp
+  label_smoothing: 0.1
+  strong_clip_aug: true
+  ema_decay: 0.9995
+  num_aux_frames: 0
+  aux_weight: 0.0
+  checkpoint_path: ${hydra:runtime.cwd}/best_vjepa2_vmae_future.pt
+  device: cuda
+
+wandb:
+  enabled: true
+  project: csc43m04ep
+  run_name: vjepa2-vmae-future-v1
+  tags: [track2, vjepa2, vmae_future, cached_tokens, external_val]
