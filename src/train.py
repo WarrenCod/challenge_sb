@@ -28,6 +28,7 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 from dataset.video_dataset import VideoFrameDataset, collect_video_samples
+from dataset.video_dataset_with_vmae_cache import VideoFrameDatasetWithVmaeCache
 from models.cmt import CMT
 from models.cnn_baseline import CNNBaseline
 from models.cnn_lstm import CNNLSTM
@@ -38,6 +39,7 @@ from models.vjepa2_anticipator import VJepa2AnticipatorClassifier
 from models.vjepa2_forecast import VJepa2ForecastClassifier
 from models.vjepa2_probe import VJepa2ProbeClassifier
 from models.vjepa2_static_specialist import VJepa2StaticSpecialistClassifier
+from models.vjepa2_vmae_future import VJepa2VmaeFutureClassifier
 
 from losses import build_loss
 from utils import (
@@ -156,6 +158,24 @@ def build_model(cfg: DictConfig) -> nn.Module:
             n_global_queries=int(cfg.model.get("n_global_queries", 16)),
             n_future_tokens=int(cfg.model.get("n_future_tokens", 32)),
         )
+    if name == "vjepa2_vmae_future":
+        return VJepa2VmaeFutureClassifier(
+            num_classes=num_classes,
+            hf_id=str(cfg.model.get("hf_id", "facebook/vjepa2-vitl-fpc64-256")),
+            pretrained=bool(cfg.model.pretrained),
+            num_frames=int(cfg.dataset.num_frames),
+            image_size=int(cfg.model.get("image_size", 256)),
+            drop_path=float(cfg.model.get("drop_path", 0.2)),
+            head_dropout=float(cfg.model.get("head_dropout", 0.1)),
+            probe_n_blocks=int(cfg.model.get("probe_n_blocks", 2)),
+            probe_n_queries=int(cfg.model.get("probe_n_queries", 16)),
+            probe_n_heads=int(cfg.model.get("probe_n_heads", 16)),
+            probe_mlp_ratio=int(cfg.model.get("probe_mlp_ratio", 4)),
+            vmae_n_tokens=int(cfg.model.get("vmae_n_tokens", 96)),
+            vmae_token_dim=int(cfg.model.get("vmae_token_dim", 1024)),
+            adapter_hidden=int(cfg.model.get("adapter_hidden", 1024)),
+            adapter_dropout=float(cfg.model.get("adapter_dropout", 0.1)),
+        )
     if name == "cmt":
         return CMT(
             num_classes=num_classes,
@@ -179,6 +199,28 @@ def _split_logits(output):
     if isinstance(output, tuple):
         return output[0], output[1]
     return output, None
+
+
+def _unpack_batch(batch, extras_names):
+    """Split a dataset batch into (video, extras_dict, labels).
+
+    Base ``VideoFrameDataset`` yields ``(video, label)``. Subclasses that emit
+    extras insert one tensor per name in ``extras_names`` between the video
+    and the label, in declared order.
+    """
+    if not extras_names:
+        video, labels = batch
+        return video, {}, labels
+    n_extras = len(extras_names)
+    if len(batch) != 2 + n_extras:
+        raise RuntimeError(
+            f"Batch tuple length {len(batch)} does not match expected "
+            f"2 + {n_extras} (extras={extras_names})"
+        )
+    video = batch[0]
+    extras = {name: batch[1 + i] for i, name in enumerate(extras_names)}
+    labels = batch[-1]
+    return video, extras, labels
 
 
 def train_one_epoch(
@@ -212,13 +254,22 @@ def train_one_epoch(
     correct = 0
     total = 0
 
+    extras_names = tuple(getattr(model, "needs_extras", ()) or ())
+
     bar = tqdm(data_loader, desc=f"{epoch_label} train", leave=False, dynamic_ncols=True)
-    for video_batch, labels in bar:
+    for batch in bar:
+        video_batch, extras, labels = _unpack_batch(batch, extras_names)
         # video_batch: (B, T, C, H, W), labels: (B,)
         video_batch = video_batch.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
+        extras = {k: v.to(device, non_blocking=True) for k, v in extras.items()}
 
         if mixup_alpha > 0:
+            if extras_names:
+                raise RuntimeError(
+                    "mixup_alpha > 0 is not supported with models that use "
+                    f"extras={extras_names}; set training.mixup_alpha=0."
+                )
             video_batch, (y_a, y_b, lam) = mixup_batch(video_batch, labels, mixup_alpha)
         else:
             y_a, y_b, lam = labels, labels, 1.0
@@ -228,7 +279,7 @@ def train_one_epoch(
         stepped = True
         if amp and scaler is not None:
             with autocast(device_type=device.type, dtype=torch.float16):
-                logits, aux_loss = _split_logits(model(video_batch))
+                logits, aux_loss = _split_logits(model(video_batch, **extras))
                 ce = lam * loss_fn(logits, y_a) + (1.0 - lam) * loss_fn(logits, y_b)
                 loss = ce + aux_weight * aux_loss if (aux_loss is not None and aux_weight > 0.0) else ce
             scaler.scale(loss).backward()
@@ -241,7 +292,7 @@ def train_one_epoch(
             # Scaler lowers the scale when it skipped the step due to inf/NaN grads.
             stepped = scaler.get_scale() >= prev_scale
         else:
-            logits, aux_loss = _split_logits(model(video_batch))
+            logits, aux_loss = _split_logits(model(video_batch, **extras))
             ce = lam * loss_fn(logits, y_a) + (1.0 - lam) * loss_fn(logits, y_b)
             loss = ce + aux_weight * aux_loss if (aux_loss is not None and aux_weight > 0.0) else ce
             loss.backward()
@@ -295,17 +346,21 @@ def evaluate_epoch(
     correct = 0
     total = 0
 
+    extras_names = tuple(getattr(model, "needs_extras", ()) or ())
+
     bar = tqdm(data_loader, desc=f"{epoch_label} val", leave=False, dynamic_ncols=True)
-    for video_batch, labels in bar:
+    for batch in bar:
+        video_batch, extras, labels = _unpack_batch(batch, extras_names)
         video_batch = video_batch.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
+        extras = {k: v.to(device, non_blocking=True) for k, v in extras.items()}
 
         if amp:
             with autocast(device_type=device.type, dtype=torch.float16):
-                logits = model(video_batch)
+                logits = model(video_batch, **extras)
                 loss = loss_fn(logits, labels)
         else:
-            logits = model(video_batch)
+            logits = model(video_batch, **extras)
             loss = loss_fn(logits, labels)
 
         running_loss += float(loss.item()) * labels.size(0)
@@ -389,31 +444,46 @@ def main(cfg: DictConfig) -> None:
     # Aux supervision (e.g. vjepa2_anticipator with future-frame regression):
     # train dataset returns num_frames + num_aux_frames frames; val/test always 0.
     num_aux_frames = int(cfg.training.get("num_aux_frames", 0))
+    # Models opt into non-video inputs via their `needs_extras` class attribute.
+    # Here we map the well-known extras to their dataset wrappers.
+    extras_names_planned = ()
+    if cfg.model.name == "vjepa2_vmae_future":
+        extras_names_planned = VJepa2VmaeFutureClassifier.needs_extras
+
+    def _make_dataset(root, samples, transform=None, clip_transform=None, aux_frames=0):
+        kwargs = dict(
+            root_dir=root,
+            num_frames=int(cfg.dataset.num_frames),
+            transform=transform,
+            clip_transform=clip_transform,
+            sample_list=samples,
+            num_aux_frames=aux_frames,
+        )
+        if extras_names_planned == ("vmae_future",):
+            split_key = "train" if root == train_dir else "val"
+            cache_path = cfg.dataset.get(f"vmae_cache_{split_key}")
+            if cache_path is None:
+                cache_path = (
+                    Path(cfg.dataset.get("vmae_cache_dir", "cache/vmae_future"))
+                    / f"{split_key}.parquet"
+                )
+            return VideoFrameDatasetWithVmaeCache(vmae_cache_path=cache_path, **kwargs)
+        return VideoFrameDataset(**kwargs)
+
     if use_strong_aug:
         train_clip_transform = build_strong_clip_transform(
             image_size=input_image_size, use_imagenet_norm=use_imagenet_norm
         )
-        train_dataset = VideoFrameDataset(
-            root_dir=train_dir,
-            num_frames=int(cfg.dataset.num_frames),
-            clip_transform=train_clip_transform,
-            sample_list=train_samples,
-            num_aux_frames=num_aux_frames,
+        train_dataset = _make_dataset(
+            train_dir, train_samples,
+            clip_transform=train_clip_transform, aux_frames=num_aux_frames,
         )
     else:
-        train_dataset = VideoFrameDataset(
-            root_dir=train_dir,
-            num_frames=int(cfg.dataset.num_frames),
-            transform=train_transform,
-            sample_list=train_samples,
-            num_aux_frames=num_aux_frames,
+        train_dataset = _make_dataset(
+            train_dir, train_samples,
+            transform=train_transform, aux_frames=num_aux_frames,
         )
-    val_dataset = VideoFrameDataset(
-        root_dir=val_root_dir,
-        num_frames=int(cfg.dataset.num_frames),
-        transform=eval_transform,
-        sample_list=val_samples,
-    )
+    val_dataset = _make_dataset(val_root_dir, val_samples, transform=eval_transform)
 
     train_loader = DataLoader(
         train_dataset,

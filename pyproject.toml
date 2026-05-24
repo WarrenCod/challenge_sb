@@ -17,6 +17,7 @@ dependencies = [
     "transformers>=4.45,<5",
     "scikit-learn>=1.3,<2",   # logistic-regression stacker (src/stacking/)
     "joblib>=1.3,<2",         # stacker .joblib persistence
+    "pyarrow>=14",            # Parquet I/O for cached feature bags (vmae_future, ...)
 ]
 
 [tool.uv]
