@@ -41,11 +41,17 @@ def _load_vmae_cache(path: Path):
             f"vmae cache at {path} missing schema metadata (n_tokens/token_dim)"
         )
     ids = table.column("video_id").to_pylist()
-    raw = table.column("tokens").to_pylist()
-    out = {}
-    for vid, flat in zip(ids, raw):
-        arr = np.asarray(flat, dtype=np.float32).reshape(n_tokens, token_dim)
-        out[vid] = arr
+    # Tokens column is FixedSizeListArray<float32, n_tokens*token_dim>. Pull the
+    # underlying contiguous float32 buffer in one shot — avoids round-tripping
+    # through Python floats (28 B each) which would 7x-inflate the cache
+    # (e.g. train: 17 GB float32 -> 124 GB Python floats, host-RAM OOM-kill).
+    tokens_col = table.column("tokens").combine_chunks()
+    values = tokens_col.flatten().to_numpy(zero_copy_only=False).astype(
+        np.float32, copy=False
+    )
+    values = values.reshape(len(ids), n_tokens, token_dim)
+    # Per-row views into the single backing buffer; dict overhead is trivial.
+    out = {vid: values[i] for i, vid in enumerate(ids)}
     return out, n_tokens, token_dim
 
 
