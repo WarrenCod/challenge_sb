@@ -244,8 +244,57 @@ def main(cfg: DictConfig) -> None:
         pin_memory=(device.type == "cuda"),
     )
 
-    video_ids: List[str] = []
-    flats: List[np.ndarray] = []
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except Exception as e:
+        raise SystemExit(f"pyarrow not installed ({e}); add 'pyarrow>=14' to pyproject.toml deps.")
+
+    # Stream RecordBatches via ParquetWriter to bound peak RAM. The earlier
+    # accumulate-then-stack-then-write pattern hit ~50 GB peak on the train
+    # split (45k clips × 96 × 1024 × 4 B = 17 GB held twice during np.stack +
+    # once more inside pyarrow), and got OOM-killed at 99%. Downstream reader
+    # (video_dataset_with_vmae_cache) uses video_id dict lookup so row order
+    # in the file is irrelevant.
+    flat_dim = n_tokens_out * token_dim
+    schema = pa.schema(
+        [
+            ("video_id", pa.string()),
+            ("tokens", pa.list_(pa.float32(), flat_dim)),
+        ],
+        metadata={
+            b"n_tokens": str(n_tokens_out).encode(),
+            b"token_dim": str(token_dim).encode(),
+            b"hf_id": hf_id.encode(),
+            b"num_frames": str(num_frames).encode(),
+            b"image_size": str(image_size).encode(),
+            b"spatial_pool": str(spatial_pool).encode(),
+            b"n_future_temporal": str(n_future_temporal).encode(),
+        },
+    )
+    chunk_rows = int(vc.get("write_chunk_rows", 256))  # ~100 MB at 393 KB/row
+    tmp = out_path.with_suffix(".parquet.tmp")
+    writer = pq.ParquetWriter(tmp, schema, compression="zstd")
+    rows_written = 0
+    buf_ids: List[str] = []
+    buf_flats: List[np.ndarray] = []
+
+    def _flush() -> None:
+        nonlocal rows_written, buf_ids, buf_flats
+        if not buf_ids:
+            return
+        batch = pa.record_batch(
+            {
+                "video_id": pa.array(buf_ids, type=pa.string()),
+                "tokens": pa.array(buf_flats, type=pa.list_(pa.float32(), flat_dim)),
+            },
+            schema=schema,
+        )
+        writer.write_batch(batch)
+        rows_written += len(buf_ids)
+        buf_ids = []
+        buf_flats = []
+
     t0 = time.time()
     with torch.no_grad():
         for i, (vids, videos) in enumerate(loader, start=1):
@@ -256,52 +305,24 @@ def main(cfg: DictConfig) -> None:
                 spatial_pool=spatial_pool, n_future_temporal=n_future_temporal,
             )  # (B, n_tokens_out, d)
             flat = pooled.reshape(pooled.size(0), -1).float().cpu().numpy().astype(np.float32)
-            video_ids.extend(list(vids))
-            flats.extend(list(flat))
+            buf_ids.extend(list(vids))
+            buf_flats.extend(list(flat))
+            if len(buf_ids) >= chunk_rows:
+                _flush()
             if i % 25 == 0:
-                done = len(video_ids)
+                done = rows_written + len(buf_ids)
                 elapsed = time.time() - t0
                 rate = done / max(elapsed, 1e-6)
                 eta = (len(samples) - done) / max(rate, 1e-6)
                 print(f"  {done}/{len(samples)} ({rate:.1f}/s, eta {eta / 60:.1f}m)", flush=True)
 
-    # Deterministic order by video_id.
-    order = np.argsort(video_ids)
-    video_ids = [video_ids[i] for i in order]
-    flats = [flats[i] for i in order]
-    arr = np.stack(flats, axis=0).astype(np.float32)  # (N, n_tokens_out * d)
-    assert arr.shape[1] == n_tokens_out * token_dim, (arr.shape, n_tokens_out, token_dim)
-
-    try:
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-    except Exception as e:
-        raise SystemExit(f"pyarrow not installed ({e}); add 'pyarrow>=14' to pyproject.toml deps.")
-
-    flat_dim = int(arr.shape[1])
-    table = pa.table(
-        {
-            "video_id": pa.array(video_ids, type=pa.string()),
-            "tokens": pa.array(list(arr), type=pa.list_(pa.float32(), flat_dim)),
-        }
-    )
-    meta = {
-        b"n_tokens": str(n_tokens_out).encode(),
-        b"token_dim": str(token_dim).encode(),
-        b"hf_id": hf_id.encode(),
-        b"num_frames": str(num_frames).encode(),
-        b"image_size": str(image_size).encode(),
-        b"spatial_pool": str(spatial_pool).encode(),
-        b"n_future_temporal": str(n_future_temporal).encode(),
-    }
-    table = table.replace_schema_metadata(meta)
-    tmp = out_path.with_suffix(".parquet.tmp")
-    pq.write_table(table, tmp, compression="zstd")
+    _flush()
+    writer.close()
     tmp.replace(out_path)
 
     elapsed = time.time() - t0
     print(
-        f"[vmae_future_cache] wrote {out_path}  rows={len(video_ids)}  "
+        f"[vmae_future_cache] wrote {out_path}  rows={rows_written}  "
         f"n_tokens={n_tokens_out}  token_dim={token_dim}  elapsed={elapsed / 60:.1f}m"
     )
 
