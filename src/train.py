@@ -587,6 +587,7 @@ def main(cfg: DictConfig) -> None:
         print(f"[train] EMA enabled (decay={ema_decay})")
 
     best_val_accuracy = 0.0
+    best_val_accuracy_ema = 0.0
     checkpoint_path = Path(cfg.training.checkpoint_path).resolve()
     last_path = checkpoint_path.with_name(checkpoint_path.stem + "_last" + checkpoint_path.suffix)
 
@@ -615,6 +616,7 @@ def main(cfg: DictConfig) -> None:
             ema.load_state_dict(state["ema"])
         start_epoch = int(state["epoch"])
         best_val_accuracy = float(state.get("best_val_accuracy", 0.0))
+        best_val_accuracy_ema = float(state.get("best_val_accuracy_ema", 0.0))
         if "rng" in state:
             restore_rng_state(state["rng"])
         print(f"[train] resuming from epoch {start_epoch + 1}/{cfg.training.epochs} (best so far {best_val_accuracy:.4f})")
@@ -719,20 +721,37 @@ def main(cfg: DictConfig) -> None:
             print(
                 f"  Saved new best model to {checkpoint_path} (val acc={val_acc:.4f})"
             )
-            # EMA weights are persisted separately (for inference TTA), keyed
-            # to the same selection epoch but never used for selection itself.
-            if ema is not None:
-                ema_path = checkpoint_path.with_name(
-                    checkpoint_path.stem + "_ema" + checkpoint_path.suffix
+
+        # EMA snapshot tracked independently: save when EMA val acc hits its
+        # own new best. The hard rule (EMA never used for selection) holds —
+        # the selection signal is still raw val acc above — but the EMA file
+        # now preserves the EMA's peak generalization point, which can occur
+        # at a different epoch than the raw peak (often earlier on big
+        # backbones that overfit late).
+        if ema is not None and val_acc_ema is not None and val_acc_ema > best_val_accuracy_ema:
+            best_val_accuracy_ema = val_acc_ema
+            ema_path = checkpoint_path.with_name(
+                checkpoint_path.stem + "_ema" + checkpoint_path.suffix
+            )
+            ema_payload: Dict[str, Any] = {
+                "model_state_dict": ema.module.state_dict(),
+                "model_name": cfg.model.name,
+                "num_classes": int(cfg.model.num_classes),
+                "pretrained": use_imagenet_norm,
+                "num_frames": int(cfg.dataset.num_frames),
+                "val_accuracy_ema": val_acc_ema,
+                "val_accuracy": val_acc,
+                "config": OmegaConf.to_container(cfg, resolve=True),
+            }
+            if cfg.model.name == "cnn_lstm":
+                ema_payload["lstm_hidden_size"] = int(
+                    cfg.model.get("lstm_hidden_size", 512)
                 )
-                ema_payload = dict(payload)
-                ema_payload["model_state_dict"] = ema.module.state_dict()
-                ema_payload["val_accuracy_ema"] = val_acc_ema
-                atomic_torch_save(ema_payload, ema_path)
-                print(
-                    f"  Saved EMA snapshot to {ema_path} (val acc[ema]={val_acc_ema:.4f}, "
-                    f"raw acc {val_acc:.4f} was the selection signal)"
-                )
+            atomic_torch_save(ema_payload, ema_path)
+            print(
+                f"  Saved new best EMA snapshot to {ema_path} "
+                f"(val acc[ema]={val_acc_ema:.4f}, raw acc this epoch={val_acc:.4f})"
+            )
 
         # Per-epoch resumable snapshot (full state, atomic, overwritten).
         atomic_torch_save(
@@ -747,6 +766,7 @@ def main(cfg: DictConfig) -> None:
                 "config": OmegaConf.to_container(cfg, resolve=True),
                 "rng": capture_rng_state(),
                 "best_val_accuracy": best_val_accuracy,
+                "best_val_accuracy_ema": best_val_accuracy_ema,
                 "train_loss": train_loss,
                 "val_loss": val_loss,
                 "val_acc": val_acc,
@@ -754,8 +774,11 @@ def main(cfg: DictConfig) -> None:
             last_path,
         )
 
-    print(f"Done. Best validation accuracy: {best_val_accuracy:.4f}")
-    wandb_log({"val/best_acc": best_val_accuracy})
+    print(
+        f"Done. Best validation accuracy: {best_val_accuracy:.4f}"
+        + (f" | best EMA: {best_val_accuracy_ema:.4f}" if best_val_accuracy_ema > 0 else "")
+    )
+    wandb_log({"val/best_acc": best_val_accuracy, "val/best_acc_ema": best_val_accuracy_ema})
     finish_wandb()
 
 
