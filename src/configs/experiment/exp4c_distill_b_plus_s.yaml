@@ -1,0 +1,112 @@
+# @package _global_
+# exp4c (Track 1): exp4a's architecture verbatim + ONE change — online ensemble
+# distillation from two CROSS-BACKBONE teachers, to push past the ~0.497
+# single-model plateau where exp4a (0.4971) and exp4b (0.4950) sit.
+#
+# Why distillation, why now:
+#   - exp4a / exp4b are at the architectural plateau for this Jabiru line.
+#     The recipe lever was tested (exp4b: shorter cosine + temporal jitter +
+#     SWA-earlier + wd 0.10) and gave −0.21 pp — schedule was not the bottleneck.
+#   - But the {3a, 3c, 4a, 4b, 3r, 3v} 6-model ensemble lands at **0.5333**,
+#     a +3.62 pp jump over the best single. Same-arch ensembles inside Jabiru
+#     are correlated ~0.85-0.91 (project_ensemble_ceiling); the lift comes
+#     specifically from CROSS-BACKBONE diversity (ViT-B MAE-v2 ⊕ ViT-S MAE-v1
+#     ⊕ VideoMAE-S/16). That diversity is what a single model lacks.
+#   - Born-again from an ensemble teacher compresses that complementary
+#     information into one student — exp2e/exp2g did exactly this on the
+#     v1 codebase. Here it's an attributable single-knob change (arch and
+#     recipe are anchored to exp4a/exp4b).
+#
+# Teachers (both load via load_teacher → embedded Hydra config):
+#   - exp4a.pt              ViT-B/16 (MAE v2) + K=6 ST + Perceiver, val 0.4971
+#   - exp3a_vivit_pairwise  ViT-S/16 (MAE v1) + K=6 ST + Perceiver, val 0.4938
+#   The two share NO encoder weights; pretraining is different (MAE v2 vs v1),
+#   variant is different (768/12 vs 384/6) — strictly more diverse than any
+#   exp4a-arch pair. exp4b is intentionally NOT a teacher: same arch + same
+#   pretrain as exp4a ⇒ near-duplicate signal, dilutes the ensemble target.
+#
+# Recipe: hybrid (exp4b's schedule lessons, exp4a's wd).
+#   - 30 ep cosine, warmup 4    : matches when val plateaus (exp4a hit best @ep15,
+#                                  exp4b @ep16 — anything longer just memorizes).
+#   - random_temporal_offset T  : per-epoch SSv2-safe jitter (free regularization;
+#                                  exp4b confirmed harmless).
+#   - SWA from ep 18            : averages the real post-peak tail.
+#   - weight_decay 0.05         : revert exp4b's 0.10 — didn't help, may have
+#                                  hurt by over-regularizing the deeper backbone.
+#   - label_smoothing 0.10      : was 0.15 — leave headroom for KD's soft target,
+#                                  which IS soft labelling already.
+#   - distill.alpha 0.5 / T 4.0 : standard born-again split.
+#   - batch_size 8              : unchanged from exp4a/4b. Smoke at bs=8 peaked
+#                                  at 7.3 GiB / 24 GiB (2 frozen ViT teachers
+#                                  add only ~1 GiB AMP each); plenty of margin.
+#   - all else (drop_path, dropout, EMA, grad_clip, pair-direction) = exp4a.
+#
+# Ascii:
+#   exp4a:  student CE only,  no teacher     →  val 0.4971 @ep15, plateau
+#   exp4b:  student CE only,  recipe-only Δ  →  val 0.4950 @ep16, plateau
+#   exp4c:  student CE + 0.5·KL(softmax_mean[exp4a, exp3a], T=4)
+#           ↑ injects the cross-backbone information the singles miss
+defaults:
+  - override /model: vit_mae_st_perceiver_b
+
+dataset:
+  num_frames: 4
+  seed: 1337
+  random_temporal_offset: true
+
+training:
+  batch_size: 8
+  lr: 1.5e-4
+  llrd: 0.65
+  epochs: 30
+  warmup_epochs: 4
+  weight_decay: 0.05
+  label_smoothing: 0.10
+  strong_clip_aug: true
+  amp: true
+  grad_clip: 0.5
+  ema: true
+  ema_decay: 0.9999
+  num_workers: 8
+  checkpoint_path: ${hydra:runtime.cwd}/checkpoints/exp4c_distill_b_plus_s.pt
+  device: cuda
+  pair_direction:
+    enabled: true
+    weight: 0.3
+    hidden_dim: 768
+  swa:
+    enabled: true
+    start_epoch: 18
+  distill:
+    teacher_ckpt:
+      - ${hydra:runtime.cwd}/checkpoints/exp4a_vitb_st_perceiver.pt
+      - ${hydra:runtime.cwd}/checkpoints/exp3a_vivit_pairwise_multiclip.pt
+    combine: softmax_mean
+    alpha: 0.5
+    temperature: 4.0
+
+submission:
+  tta_clips: 1
+
+wandb:
+  enabled: true
+  run_name: exp4c_distill_b_plus_s
+  run_id: exp4c_distill_b_plus_s
+  tags:
+    [
+      track1,
+      stage2,
+      mae,
+      vit_b,
+      mae_v2,
+      perceiver,
+      timesformer,
+      spacetime,
+      ensemble_distill,
+      cross_backbone_teacher,
+      ema,
+      swa,
+      pair_direction,
+      temporal_jitter,
+      real_val,
+    ]
