@@ -1,17 +1,10 @@
 """Composer + registries + factory for the plug-and-play video model.
 
-Usage from a future build_model branch:
-
-    from models.modular import build_modular_model
-    model = build_modular_model(cfg.model, num_classes=cfg.num_classes)
-
-Expected cfg shape:
-
     model:
       name: modular
-      spatial:    { name: resnet, variant: resnet18, pretrained: true }
-      temporal:   { name: transformer, num_heads: 8, num_layers: 2 }
-      classifier: { name: linear }        # or: { name: mlp, hidden_dim: 512, dropout: 0.5 }
+      spatial:    { name: dinov2, variant: ..., pretrained: true }
+      temporal:   { name: transformer, num_heads: 12, num_layers: 2 }
+      classifier: { name: mlp, hidden_dim: 768, dropout: 0.2 }
 
 `in_dim` / `num_classes` are injected by the factory — do not put them in the config.
 """
@@ -24,16 +17,8 @@ import torch
 import torch.nn as nn
 
 from models.base import Classifier, SpatialEncoder, TemporalProcessor
-from models.classifier.linear import LinearClassifier
 from models.classifier.mlp import MLPClassifier
 from models.spatial.dinov2 import DINOv2Encoder
-from models.spatial.resnet import ResNetEncoder
-from models.spatial.resnet_tsm import ResNetTSMEncoder
-from models.spatial.vit import ViTEncoder
-from models.spatial.vit_mae import ViTMAEEncoder
-from models.temporal.diff_transformer import DiffTransformerTemporal
-from models.temporal.lstm import LSTMTemporal
-from models.temporal.mean_pool import MeanPoolTemporal
 from models.temporal.transformer import TransformerTemporal
 
 try:
@@ -45,20 +30,12 @@ except ImportError:
 
 
 SPATIAL_REGISTRY: Dict[str, type] = {
-    "resnet": ResNetEncoder,
-    "resnet_tsm": ResNetTSMEncoder,
-    "vit": ViTEncoder,
-    "vit_mae": ViTMAEEncoder,
     "dinov2": DINOv2Encoder,
 }
 TEMPORAL_REGISTRY: Dict[str, type] = {
-    "mean_pool": MeanPoolTemporal,
-    "lstm": LSTMTemporal,
     "transformer": TransformerTemporal,
-    "diff_transformer": DiffTransformerTemporal,
 }
 CLASSIFIER_REGISTRY: Dict[str, type] = {
-    "linear": LinearClassifier,
     "mlp": MLPClassifier,
 }
 

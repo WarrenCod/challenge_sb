@@ -35,7 +35,7 @@ Run from the repo root (Hydra resolves `configs/` via `config_path="configs"` in
 # No DATA override needed unless you point at a different dataset.
 
 # Smoke test FIRST — always — before any long run (short, stays in foreground)
-python src/train.py experiment=baseline_from_scratch dataset.max_samples=64 training.epochs=1 training.batch_size=4
+python src/train.py experiment=vjepa2_l_256_probe dataset.max_samples=64 training.epochs=1 training.batch_size=4
 
 # Full training — launch via scripts/launch.sh, which wraps the run in
 # scripts/train_robust.sh (auto-restart on crash, resumes from <ckpt>_last.pt)
@@ -43,8 +43,8 @@ python src/train.py experiment=baseline_from_scratch dataset.max_samples=64 trai
 # death (a bare-tmux launch killed the v4 resume on 2026-05-08).
 # IMPORTANT: always pass PYTHON explicitly — the project venv (.venv/bin/python) is
 # owned by stanislas.mischler and not executable by yassine. Use system Anaconda instead.
-PYTHON=/usr/local/Anaconda3-2025.06/bin/python3 bash scripts/launch.sh baseline_pretrained
-PYTHON=/usr/local/Anaconda3-2025.06/bin/python3 bash scripts/launch.sh exp3_ibot_transformer ibot
+PYTHON=/usr/local/Anaconda3-2025.06/bin/python3 bash scripts/launch.sh vjepa2_l_256_probe
+PYTHON=/usr/local/Anaconda3-2025.06/bin/python3 bash scripts/launch.sh vjepa2_forecast
 # Follow output:  tail -f logs/<experiment>.log
 # Watchdog PID:   cat logs/<experiment>.pid
 # Halt cleanly:   touch /Data/challenge_sb/STOP   # blocks the next retry

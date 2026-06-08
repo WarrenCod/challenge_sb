@@ -1,30 +1,8 @@
 # @package _global_
-# Track-2: V-JEPA 2 anticipator architecture with a binary "pretend vs real"
-# completion auxiliary head.
-#
-# Why: classes 11/13/14/15/16/17/22/29 are the four pretend/real pairs that
-# all current models collapse most aggressively (esp. 11, 16, 17 per the
-# existing per-class diagnostics). A small explicit binary supervision on the
-# shared representation gives the encoder a direct signal for the pretend/real
-# axis, which CE alone has failed to learn.
-#
-# Pair definitions (verified against processed_data/train/ folder names):
-#   14 Pretending-pick    <-> 11 Picking-up
-#   15 Pretending-pour    <-> 13 Pouring-out
-#   16 Pretending-put     <-> 22 Putting-into
-#   17 Pretending-throw   <-> 29 Throwing
-#
-# Aux loss policy:
-#   - BCEWithLogits over valid samples only (masked).
-#   - Averaged over valid samples (NOT over batch) so weight isn't diluted
-#     when most batches have few pretend/real samples.
-#   - NaN-guarded; non-finite contributions are skipped per step.
-#   - Per train.py, if aux > 10x CE for a batch, that batch's aux contribution
-#     is silently skipped and a warning printed.
-#
-# Aux weight: capped at 0.15 by project rule (past failure at 0.5+).
-#   Default here: 0.10 — small enough to never dominate CE, large enough to
-#   shift the representation.
+# V-JEPA 2 anticipator backbone + a binary "pretend vs real" auxiliary head.
+# Adds explicit supervision on the pretend/real axis (pairs 14<->11, 15<->13,
+# 16<->22, 17<->29) that CE alone collapses. Masked BCEWithLogits over valid
+# samples; aux weight capped at 0.15 (default 0.10).
 defaults:
   - override /model: vjepa2_anticipator
 

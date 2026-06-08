@@ -4,7 +4,7 @@ Train a video classifier on folders of frames.
 Run from the ``src/`` directory (so ``configs/`` resolves)::
 
     python train.py
-    python train.py experiment=cnn_lstm
+    python train.py experiment=vjepa2_l_256_probe
 
 Pick an **experiment** under ``configs/experiment/`` (each one selects a model and can
 add more overrides). You can still override any key, e.g. ``model.pretrained=false``.
@@ -32,9 +32,6 @@ from dataset.video_dataset import VideoFrameDataset, collect_video_samples
 from dataset.video_dataset_label_aware import LabelAwareVideoFrameDataset
 from dataset.video_dataset_with_hand import VideoFrameDatasetWithHand
 from dataset.video_dataset_with_vmae_cache import VideoFrameDatasetWithVmaeCache
-from models.cmt import CMT
-from models.cnn_baseline import CNNBaseline
-from models.cnn_lstm import CNNLSTM
 from models.modular import build_modular_model
 from models.videomae import VideoMAEClassifier
 from models.vjepa2 import VJepa2Classifier
@@ -70,15 +67,6 @@ def build_model(cfg: DictConfig) -> nn.Module:
     name = cfg.model.name
     num_classes = cfg.model.num_classes
 
-    if name == "cnn_baseline":
-        return CNNBaseline(num_classes=num_classes, pretrained=cfg.model.pretrained)
-    if name == "cnn_lstm":
-        hidden = cfg.model.get("lstm_hidden_size", 512)
-        return CNNLSTM(
-            num_classes=num_classes,
-            pretrained=cfg.model.pretrained,
-            lstm_hidden_size=int(hidden),
-        )
     if name == "modular":
         return build_modular_model(cfg.model, num_classes=num_classes)
     if name == "videomae":
@@ -215,21 +203,6 @@ def build_model(cfg: DictConfig) -> nn.Module:
             adapter_hidden=int(cfg.model.get("adapter_hidden", 1024)),
             adapter_dropout=float(cfg.model.get("adapter_dropout", 0.1)),
         )
-    if name == "cmt":
-        return CMT(
-            num_classes=num_classes,
-            num_frames=int(cfg.dataset.num_frames),
-            pretrained=bool(cfg.model.pretrained),
-            c_prime=int(cfg.model.c_prime),
-            motion_widths=list(cfg.model.motion_widths),
-            d=int(cfg.model.d),
-            set_num_blocks=int(cfg.model.set_num_blocks),
-            set_num_heads=int(cfg.model.set_num_heads),
-            set_ffn_mult=int(cfg.model.set_ffn_mult),
-            head_hidden=int(cfg.model.head_hidden),
-            dropout=float(cfg.model.dropout),
-        )
-
     raise ValueError(f"Unknown model.name: {name}")
 
 
@@ -910,11 +883,6 @@ def main(cfg: DictConfig) -> None:
                 "val_accuracy": val_acc,
                 "config": OmegaConf.to_container(cfg, resolve=True),
             }
-            if cfg.model.name == "cnn_lstm":
-                payload["lstm_hidden_size"] = int(
-                    cfg.model.get("lstm_hidden_size", 512)
-                )
-
             atomic_torch_save(payload, checkpoint_path)
             print(
                 f"  Saved new best model to {checkpoint_path} (val acc={val_acc:.4f})"
@@ -941,10 +909,6 @@ def main(cfg: DictConfig) -> None:
                 "val_accuracy": val_acc,
                 "config": OmegaConf.to_container(cfg, resolve=True),
             }
-            if cfg.model.name == "cnn_lstm":
-                ema_payload["lstm_hidden_size"] = int(
-                    cfg.model.get("lstm_hidden_size", 512)
-                )
             atomic_torch_save(ema_payload, ema_path)
             print(
                 f"  Saved new best EMA snapshot to {ema_path} "

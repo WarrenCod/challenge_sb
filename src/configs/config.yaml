@@ -1,13 +1,13 @@
 # Main Hydra config: composes model, data, train, and experiment bundle.
-# Run from `src/`:  python train.py experiment=cnn_lstm
+# Run from `src/`:  python train.py experiment=vjepa2_l_256_probe
 defaults:
   - _self_                                # base values; defaults below merge ON TOP
-  - model: cnn_baseline
+  - model: vjepa2_l_256_probe
   - data: default
   - train: default
   - augmentation: light                   # video augmentation preset (light|heavy|none)
   - stacking: default                     # ensemble stacking config (src/stacking/)
-  - experiment: baseline_from_scratch     # experiment cfg has the final say
+  - experiment: vjepa2_l_256_probe        # experiment cfg has the final say
 
 # Optional: where Hydra stores run outputs (checkpoints printed in train.py)
 hydra:

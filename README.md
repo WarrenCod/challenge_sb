@@ -33,7 +33,7 @@ cd src
 Or from the repo root:
 
 ```bash
-python src/train.py experiment=cnn_lstm
+python src/train.py experiment=vjepa2_l_256_probe
 ```
 
 ## How the code is organized
@@ -52,22 +52,31 @@ The main composition file is `configs/config.yaml`. Global values such as `num_c
 
 ### Experiments (recommended way to train)
 
-An **experiment** selects which model and other settings (learning rate, optimizer, data augmentation) to use without editing Python. Defaults live in `configs/experiment/`:
+An **experiment** selects which model and other settings (learning rate, optimizer, data augmentation) to use without editing Python. This is a **Track 2 (Open World)** submission centred on **V-JEPA 2**; DINOv2 and VideoMAE are kept as ensemble/comparison backbones. Defaults live in `configs/experiment/`:
 
-- `baseline_from_scratch` — ResNet18 backbone, average pooling over time (Track 1 - Closed World)
-- `baseline_pretrained` — pretrained ResNet18 backbone, average pooling over time (Track 2 - Open World)
+V-JEPA 2 (ViT-L/16, SSL web-video prior) — one backbone, several readouts:
+- `vjepa2_l_256` — mean-pool over the 512 space-time tokens
+- `vjepa2_l_256_probe` — 16-query / 2-block attentive probe (the flagship readout)
+- `vjepa2_forecast` — + TemporalExtrapolator (explicit Δ = t1−t0 + autoregressive t2̂/t3̂)
+- `vjepa2_anticipator` — motion + class-conditioned probe stack
+- `vjepa2_static_specialist` / `vjepa2_focal_specialist` — per-token motion-magnitude feature for static-action classes (balanced-CE vs focal ablation)
+- `vjepa2_completion_aux` — + binary pretend-vs-real auxiliary head
+- `vjepa2_hand_aux` — + cached MediaPipe hand-keypoint features fused at the head
+- `vjepa2_vmae_future` — + cached VideoMAE future-frame tokens fused into the probe
+
+Comparison backbones: `videomae_l_k400` (K400-supervised), `exp_dinov2_transformer` (image-SSL + temporal Transformer).
 
 Run:
 
 ```bash
-python src/train.py experiment=baseline_from_scratch
+python src/train.py experiment=vjepa2_l_256_probe
 ```
 
 This sets the active `model` group (via Hydra `override /model: ...`). You can still override any field:
 
 ```bash
-python train.py experiment=baseline_from_scratch model.pretrained=false dataset.train_dir=/path/to/train
-python train.py training.epochs=10 training.batch_size=16 training.lr=0.0001
+python train.py experiment=vjepa2_l_256_probe augmentation=heavy training.batch_size=8
+python train.py training.epochs=30 training.lr=1e-4
 ```
 
 The best checkpoint is written to **`training.checkpoint_path`** (see printed path). It always stores the **full merged Hydra config**, so evaluation and submission reload the same architecture automatically.

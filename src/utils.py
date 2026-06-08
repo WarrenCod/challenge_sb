@@ -116,7 +116,7 @@ def build_llrd_param_groups(
     if not hasattr(model, "spatial") or not hasattr(model.spatial, "ordered_layers"):
         raise ValueError(
             "build_llrd_param_groups expects a ModularVideoModel whose spatial encoder "
-            "implements ordered_layers() (e.g. ViTMAEEncoder)."
+            "implements ordered_layers() (e.g. DINOv2Encoder)."
         )
 
     spatial_layers = list(model.spatial.ordered_layers())

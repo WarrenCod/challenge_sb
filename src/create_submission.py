@@ -145,7 +145,7 @@ def build_model_from_checkpoint(ckpt: Dict[str, Any]) -> torch.nn.Module:
     cfg = OmegaConf.create(
         {
             "model": {
-                "name": ckpt.get("model_name", "cnn_baseline"),
+                "name": ckpt.get("model_name", "vjepa2_probe"),
                 "num_classes": int(ckpt["num_classes"]),
                 "pretrained": bool(ckpt.get("pretrained", True)),
                 "lstm_hidden_size": int(ckpt.get("lstm_hidden_size", 512)),

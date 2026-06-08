@@ -1,8 +1,5 @@
 from models.base import Classifier, SpatialEncoder, TemporalProcessor
-from models.classifier.linear import LinearClassifier
 from models.classifier.mlp import MLPClassifier
-from models.cnn_baseline import CNNBaseline
-from models.cnn_lstm import CNNLSTM
 from models.modular import (
     CLASSIFIER_REGISTRY,
     SPATIAL_REGISTRY,
@@ -13,24 +10,15 @@ from models.modular import (
     build_spatial,
     build_temporal,
 )
-from models.spatial.resnet import ResNetEncoder
-from models.spatial.vit import ViTEncoder
-from models.temporal.lstm import LSTMTemporal
-from models.temporal.mean_pool import MeanPoolTemporal
+from models.spatial.dinov2 import DINOv2Encoder
 from models.temporal.transformer import TransformerTemporal
 
 __all__ = [
-    "CNNBaseline",
-    "CNNLSTM",
     "SpatialEncoder",
     "TemporalProcessor",
     "Classifier",
-    "ResNetEncoder",
-    "ViTEncoder",
-    "MeanPoolTemporal",
-    "LSTMTemporal",
+    "DINOv2Encoder",
     "TransformerTemporal",
-    "LinearClassifier",
     "MLPClassifier",
     "ModularVideoModel",
     "build_modular_model",
