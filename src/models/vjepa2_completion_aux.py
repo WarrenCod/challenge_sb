@@ -1,41 +1,15 @@
-"""V-JEPA 2 + completion-pair auxiliary head.
+"""V-JEPA 2 anticipator + a binary "pretend vs real" auxiliary head.
 
-Same backbone, motion module, anticipator, and attentive probe as
-``vjepa2_anticipator``. Adds ONE small binary head on the global pooled
-feature, supervised by a "pretend vs real" target derived from class-pair
-groupings:
+Same backbone/motion/anticipator/probe as vjepa2_anticipator, plus one small
+binary head on the global pooled feature supervised by pretend-vs-real pairs
+(pretend 14/15/16/17 vs real 11/13/22/29; all other classes ignored). Gives the
+shared representation an explicit pretend/real signal that CE alone fails to
+learn on these collapse-prone classes.
 
-  pretend (label 0):  14 Pretending-pick   15 Pretending-pour-out
-                      16 Pretending-put    17 Pretending-throw
-  real (label 1):     11 Picking-up        13 Pouring-out
-                      22 Putting-into      29 Throwing
-  other (ignore -1):  all 24 remaining classes
-
-The motivation is to give the shared representation an explicit
-pretend/real signal — these are the classes where the existing models
-collapse the most, and the pretend/real distinction is the discriminative
-feature the main head keeps failing to learn from CE alone.
-
-Aux loss policy
----------------
-- BCEWithLogitsLoss over valid samples only (masked).
-- If a batch has NO valid samples, the aux loss is returned as ``None``
-  for that step; train.py treats ``None`` as "no aux contribution this step".
-- Averaging is over valid samples (NOT over the full batch) so the effective
-  weight isn't diluted when most batches have few pretend/real samples.
-- aux_weight is read from ``cfg.aux_weights.completion`` and is capped at
-  0.15 by train.py per the project-wide aux-weight rule.
-
-Detach contract
----------------
-The aux head shares the global probe feature with the main classifier —
-that's the whole point of aux supervision. NO detach here.
-
-Class-27 absence
-----------------
-Class 27 is absent from the dataset. The aux target derivation iterates over
-``PRETEND_LABELS`` and ``REAL_LABELS`` (explicit allowlists) so a missing
-class 27 changes nothing.
+Aux loss: masked BCEWithLogits over valid samples only (None when a batch has
+none), averaged over valid samples, weight capped at 0.15 by train.py. The aux
+head shares the probe feature (no detach). Class 27's absence is harmless —
+targets come from explicit allowlists.
 """
 
 from __future__ import annotations

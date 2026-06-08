@@ -1,27 +1,14 @@
-"""V-JEPA 2 encoder + motion + future-anticipator + class-conditional probe.
+"""V-JEPA 2 probe + motion + future-anticipator + class-conditional head.
 
-Pipeline::
+From t0/t1 (the two tubelet halves) it builds a motion feature (t1-t0), a
+32-query anticipator over [t0, t1, motion], and a probe whose queries are 33
+class prototypes + 16 global queries; logits combine prototype cosine
+similarity with a global linear head.
 
-  backbone(4 frames)  ->  (B, 512, d)
-      t0 = tokens[:, :256]    frames 1,2  (tubelet position 0)
-      t1 = tokens[:, 256:]    frames 3,4  (tubelet position 1)
-
-  motion = MotionEncoder((t1 - t0).detach())            (B, 256, d)
-  future = Anticipator(q=K=32, kv=[t0.det, t1.det, motion])  (B, 32, d)
-
-  probe queries = cat(class_queries[33], global_queries[16])  (49, d)
-  probe context = cat(t0, t1, motion, future)                 (B, 800, d)
-  probe -> (B, 49, d)
-
-  class_logits = cos(probe_out[:33], prototypes[33]) / temperature
-  global_logits = Linear(d, 33)(mean(probe_out[33:]))
-  logits = class_logits + global_logits
-
-Detach contract — to avoid the asymmetric backbone gradient pushes that have
-caused collapse in past runs (vjepa2_forecast post-mortems), every cold-init
-module receives detached backbone tensors. Backbone gradient reaches the
-encoder only through the probe's t0 / t1 keys (undetached), which is the same
-single fine-tuning path used by vjepa2_probe and vjepa2_forecast.
+Detach contract: every cold-init module sees detached backbone tensors, so
+gradient reaches the encoder only through the probe's (undetached) t0/t1 keys
+— the single fine-tuning path shared with vjepa2_probe, which avoids the
+asymmetric-gradient collapse seen in earlier runs.
 """
 
 from __future__ import annotations

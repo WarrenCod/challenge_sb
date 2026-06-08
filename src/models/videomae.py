@@ -1,20 +1,10 @@
-"""VideoMAE classifier (joint space-time ViT, K400-pretrained).
+"""VideoMAE classifier: joint space-time ViT, K400-pretrained.
 
-Per-tubelet space-time encoder loaded from HuggingFace (MCG-NJU/videomae-base by
-default — ViT-B/16, self-supervised pretraining on Kinetics-400). Tubelet patch
-embed is (2, 16, 16): 4 frames @ 224 -> 2 temporal * 14 * 14 = 392 tokens. The
-encoder applies joint space-time attention across all tokens.
-
-The wrapper is shaped to look like a ModularVideoModel from the harness's POV
-(``model.spatial.ordered_layers()`` for LLRD, head sits outside ``.spatial``):
-
-    spatial (VideoMAEModel + ordered_layers)   (B,T,C,H,W) -> (B,N,d)
-            ^ LLRD applies here
-    head    (LayerNorm + dropout + Linear)     (B,d)       -> (B,K)
-            ^ base_lr (no decay)
-
-Pooling is mean over all space-time tokens — matches the original VideoMAE
-classification recipe.
+Loads an HF ``MCG-NJU/videomae-*`` encoder (tubelet (2,16,16): 4 frames @ 224
+-> 392 tokens, joint space-time attention). Mean-pools all tokens -> LayerNorm +
+dropout + Linear head. Exposes ``ordered_layers()`` so LLRD applies to the
+backbone while the head trains at base LR. K400-supervised prior — the
+comparison partner to V-JEPA's SSL prior.
 """
 
 from __future__ import annotations

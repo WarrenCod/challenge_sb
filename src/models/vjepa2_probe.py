@@ -1,14 +1,9 @@
-"""V-JEPA 2 classifier with multi-block attentive probe head.
+"""V-JEPA 2 with a multi-block attentive-probe head (replaces mean-pool).
 
-Replaces the mean-pool over 512 space-time tokens used in vjepa2.py with
-the V-JEPA 2-style attentive probe: K learnable queries cross-attend over
-encoder tokens through N blocks of {cross-attn -> self-attn -> MLP}, then
-mean-pool the K queries -> Linear.
-
-Backbone reused from vjepa2.py (``VJepa2EncoderWrap``) untouched, so LLRD
-(via ``model.spatial.ordered_layers()``) keeps the same scope. The probe
-lives outside ``.spatial`` and is collected into the existing head param
-group; ``training.head_lr_mult`` (plumbed in train.py / utils.py) scales it.
+K learnable queries cross-attend over the 512 encoder tokens through N blocks
+of {cross-attn -> self-attn -> MLP}, then mean-pool the queries -> Linear.
+Backbone is reused from vjepa2.py unchanged (same LLRD scope); the probe sits
+in the head param group and is scaled by ``training.head_lr_mult``.
 """
 
 from __future__ import annotations

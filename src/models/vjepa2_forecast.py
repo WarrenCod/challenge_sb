@@ -1,30 +1,12 @@
-"""V-JEPA 2 encoder + analytic temporal extrapolation + compact bottleneck + attentive probe.
+"""V-JEPA 2 probe + analytic temporal extrapolation + compact bottleneck.
 
-Pipeline:
-  backbone(4 frames)
-      -> t0 (B, N_s, d)   frames 1-2  (tubelet position 0)
-         t1 (B, N_s, d)   frames 3-4  (tubelet position 1)
+Splits the 512 tokens into t0 (frames 1-2) and t1 (frames 3-4), forms an
+analytic constant-velocity step t2_hat = (2*t1 - t0).detach(), plus an 8-query
+learned bottleneck over [t0, t1]. The probe attends over [t0, t1, t2_hat,
+bottleneck]. Backbone gradient flows only through t0/t1 (the probe-only path),
+so a degenerate bottleneck just falls back to probe performance.
 
-  Analytic (zero params):
-    t2_hat = (2·t1 − t0).detach()        constant-velocity +1 step in feature space
-
-  Learned (compact):
-    bottleneck(t0.detach(), t1.detach())  K=8 queries cross-attend over [t0, t1]
-    → (B, K, d) temporal concept tokens
-
-  probe([t0, t1, t2_hat, bottleneck])    256+256+256+K = 776 tokens
-  head → (B, num_classes)
-
-Backbone gradient paths: only t0, t1 directly — identical to probe-only.
-If bottleneck produces degenerate tokens the probe gracefully ignores them
-and falls back to probe-only performance (K/776 ≈ 1% of context).
-
-Token-split assumption
-----------------------
-V-JEPA 2 with tubelet_size=2 flattens in (temporal, height, width) order:
-  tokens[0 : N_s]      = tubelet t=0  (frames 1, 2)
-  tokens[N_s : 2*N_s]  = tubelet t=1  (frames 3, 4)
-where N_s = (image_size // patch_size)^2 = 256 for the default 256px/16px config.
+Token order (tubelet_size=2): tokens[0:256] = t0, tokens[256:512] = t1.
 """
 
 from __future__ import annotations

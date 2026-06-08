@@ -1,8 +1,34 @@
-# Video classification challenge
+# Video classification challenge — Track 2 (Open World)
 
-This repository contains the codebase for the CSC_43M04_EP - Modal d'informatique - Deep Learning in Computer Vision Challenge "What_Happens_Next?" 
+Codebase for the CSC_43M04_EP (Modal d'informatique, Deep Learning in Computer
+Vision) challenge **"What Happens Next?"** — classify a clip of extracted JPG
+frames into one of 33 Something-Something-v2-style action classes.
 
-The codebase allows to train a **video classifier** on folders of extracted frames. Each video is a directory of JPG frames; the model sees a fixed number of frames per clip and predicts one class among 33 action categories.
+This is a **Track 2** submission built around **V-JEPA 2**: one SSL-pretrained
+space-time backbone, explored through a family of readout heads (attentive
+probe, temporal forecast, anticipator, static/intent specialists, and
+pretend/real · hand-keypoint · VideoMAE-future auxiliary fusions), combined by a
+learned **stacking** ensemble. DINOv2 and VideoMAE are kept as comparison
+backbones.
+
+## Repository structure
+
+```
+src/
+  train.py              training loop; saves best-by-val-acc checkpoint (+ EMA)
+  evaluate.py           top-1/top-5 on the full external val set
+  create_submission.py  test-set inference -> video_name,predicted_class CSV
+  analyze_predictions.py per-class accuracy + confusion-matrix diagnostics
+  models/               vjepa2*.py (backbone + readout heads), videomae.py,
+                        modular.py (DINOv2 assembler)
+  dataset/              frame loading + label-aware / hand / vmae-cache variants
+  dataset/augmentations.py  tiered clip augmentation + label-aware HFlip
+  losses/               focal + balanced-CE factory
+  preprocessing/        offline hand-keypoint and VideoMAE-future caches
+  stacking/             cache predictions, fit/predict the meta-classifier
+  configs/              Hydra: experiment/ · model/ · data/ · train/ · augmentation/
+tests/                  augmentation invariants (incl. the no-unauthorised-HFlip gate)
+```
 
 ## Getting the data
 

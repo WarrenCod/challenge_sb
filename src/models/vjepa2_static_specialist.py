@@ -1,34 +1,14 @@
-"""V-JEPA 2 + motion-magnitude feature + attentive probe — the static/intent specialist.
+"""V-JEPA 2 probe + per-token motion-magnitude feature: the static specialist.
 
-Purpose
--------
-The vjepa2_forecast and vjepa2_anticipator models COLLAPSE static-start classes
-(Picking-up 0.30->0.03, Spilling 0.60->0.00, Pretending-put 0.24->0.00): their
-forecast/anticipator tokens carry a motion extrapolation that is pure noise when
-the object is static in frames 1-4, so those classes get absorbed into moving
-neighbours. The bare probe does NOT collapse them (it has no forecast tokens) —
-so this specialist is built on the probe context, deliberately WITHOUT any
-forecast/anticipator tokens.
+Purpose: the forecast/anticipator models collapse static-start classes
+(Picking-up, Spilling, Pretending-put) because their motion-extrapolation
+tokens are noise when nothing moves. This model drops those tokens and instead
+feeds the probe an explicit ||t1 - t0|| per-token magnitude — which patches
+moved vs stayed static. Paired with class-balanced CE
+(training.loss=balanced_ce) it targets exactly the collapse classes.
 
-It adds one thing the bare probe lacks: an explicit per-token motion-magnitude
-feature. ||t1 - t0|| per spatial token tells the probe which patches moved and
-which are static — the cue that separates a static-start action from a moving
-one. Combined with class-balanced CE (train.py: training.loss=balanced_ce) this
-directly targets the collapse classes.
-
-Pipeline::
-
-  backbone(4 frames)  ->  (B, 512, d)
-      t0 = tokens[:, :256]    frames 1,2
-      t1 = tokens[:, 256:]    frames 3,4
-
-  motion = MotionMagnitudeEncoder((t1 - t0).detach())   (B, 256, d)
-  probe context = cat(t0, t1, motion)                   (B, 768, d)
-  probe -> mean-pool -> Linear -> (B, 33)
-
-Detach contract: motion sees only detached backbone signal; backbone gradient
-reaches the encoder solely through the probe's t0/t1 keys — the same single
-fine-tuning path as vjepa2_probe (no collapse risk).
+Detach contract: motion sees only detached backbone signal; gradient reaches
+the encoder solely through the probe's t0/t1 keys (no collapse risk).
 """
 
 from __future__ import annotations

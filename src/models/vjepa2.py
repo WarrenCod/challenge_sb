@@ -1,23 +1,10 @@
-"""V-JEPA 2 classifier (joint space-time ViT, SSL-pretrained on web video).
+"""V-JEPA 2 classifier: joint space-time ViT, SSL-pretrained on web video.
 
-Per-tubelet space-time encoder loaded from HuggingFace
-(``facebook/vjepa2-vitl-fpc64-256`` by default — ViT-L/16, SSL pretraining only,
-no supervised K400 head). Tubelet patch embed is (2, 16, 16): 4 frames @ 256
--> 2 temporal * 16 * 16 = 512 tokens.  Attention is RoPE-based, so the
-positional encoding is parameter-free and stays in-distribution across crop
-sizes — no pos-embed interpolation to debug.
-
-Shaped to look like a ModularVideoModel from the harness's POV
-(``model.spatial.ordered_layers()`` for LLRD, head sits outside ``.spatial``),
-identical to VideoMAEClassifier so train.py / utils.py reuse applies as-is:
-
-    spatial (VJEPA2Model + ordered_layers)     (B,T,C,H,W) -> (B,N,d)
-            ^ LLRD applies here
-    head    (LayerNorm + dropout + Linear)     (B,d)       -> (B,K)
-            ^ base_lr (no decay)
-
-Pooling is mean over all space-time tokens — parity with VideoMAEClassifier;
-V-JEPA 2's attentive pooler is reserved for a v2 head if mean-pool plateaus.
+Loads the HF ``facebook/vjepa2-vitl-fpc64-256`` encoder (ViT-L/16, SSL only,
+no K400 head). Tubelet patch embed (2,16,16): 4 frames @ 256 -> 512 tokens with
+parameter-free RoPE positions. Mean-pools all space-time tokens -> LayerNorm +
+dropout + Linear head. Exposes ``ordered_layers()`` so LLRD applies to the
+backbone while the head trains at base LR.
 """
 
 from __future__ import annotations

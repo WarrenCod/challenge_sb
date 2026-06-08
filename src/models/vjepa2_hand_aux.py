@@ -1,28 +1,13 @@
-"""V-JEPA 2 + cached MediaPipe Hand features fused into a single classifier.
+"""V-JEPA 2 probe + cached MediaPipe hand-keypoint features fused at the head.
 
-Pipeline::
+The clip side is identical to vjepa2_probe; pre-computed per-clip hand features
+(278-d, see preprocessing/hand_features.py) pass through a small MLP and
+concatenate with the clip embedding before the Linear head. Declares
+``needs_extras = ("hand",)`` so the train loop yields (video, hand, label).
 
-  video (B, 4, C, H, W) ---> VJepa2 encoder ---> AttnProbe ---> clip_emb (B, d=1024)
-  hand_features (B, 278) ---> small MLP -----------> hand_emb (B, 64)
-  concat(clip_emb, hand_emb) (B, d+64) ---> Linear((d+64) -> 33) ---> logits
-
-The clip side is byte-identical to ``vjepa2_probe`` — same backbone, same probe.
-The hand side is fed *pre-computed* per-clip features (see
-``src/preprocessing/hand_features.py``). Those features arrive already detached
-(they were produced by MediaPipe on CPU and cached to Parquet); they flow
-through a learnable MLP, which is fine.
-
-This model expects the *dataset* to yield ``(video, hand, label)`` triplets. We
-expose ``needs_extras = ("hand",)`` so the training loop knows to pass both
-tensors and any future variant can opt in to extra inputs the same way.
-
-CRITICAL: This model has no horizontal-flip awareness in the hand features —
-the cache was extracted with `static_image_mode=True` on the raw frames, so
-augmentations that flip the video left/right would invalidate the hand
-keypoints. Do not pair this model with HFlip augmentations until the cache is
-recomputed accordingly. The label-swap pair (18,19) HFlip is the *one*
-flip permitted in this project, and it should be kept off when training this
-model — assert at train-time via the experiment config.
+CRITICAL: hand keypoints are absolute image coords cached on un-flipped frames,
+so this model must NOT be trained with any horizontal-flip augmentation
+(including the otherwise-permitted 18<->19 label-swap flip).
 """
 
 from __future__ import annotations

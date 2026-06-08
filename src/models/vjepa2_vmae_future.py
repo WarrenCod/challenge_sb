@@ -1,25 +1,10 @@
-"""V-JEPA 2 + VideoMAE 'future' token bag fused inside the attentive probe.
+"""V-JEPA 2 probe + a cached VideoMAE "future" token bag fused into the probe.
 
-V-JEPA 2 only sees 4 frames. The rest of the clip — the future relative to
-V-JEPA's window — is encoded *offline* by a frozen VideoMAE backbone and
-cached as a small token bag per clip (see
-``src/preprocessing/vmae_future_cache.py``). At train time we lift the cached
-tokens through a small adapter MLP into V-JEPA's d, project them spatially via
-LayerNorm, and concatenate them onto the AttnProbe context.
-
-Pipeline::
-
-  video (B, 4, C, H, W) --> VJepa2 encoder --> visible_tokens (B, 512, d)
-  vmae_future_cache  (B, T_v, d_v)        --> Adapter MLP --> future_tokens (B, T_v, d)
-  probe_ctx = concat(visible_tokens, future_tokens)       (B, 512+T_v, d)
-  probe(queries=K, kv=probe_ctx)                           (B, K, d)
-  head(mean-pool over K) -> logits (B, 33)
-
-The cached VideoMAE tensors arrive pre-detached (no live VideoMAE forward at
-train time). The adapter MLP has its own grads — fine.
-
-Declares ``needs_extras = ("vmae_future",)`` so the train loop forwards
-the cached bag as a kwarg.
+V-JEPA sees only 4 frames; the rest of the clip is encoded offline by a frozen
+VideoMAE and cached per clip (preprocessing/vmae_future_cache.py). The cached
+tokens are lifted through an adapter MLP into V-JEPA's width and concatenated
+onto the probe context alongside the 512 visible tokens. Declares
+``needs_extras = ("vmae_future",)``; cached tensors arrive pre-detached.
 """
 
 from __future__ import annotations
