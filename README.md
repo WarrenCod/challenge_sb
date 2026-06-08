@@ -44,19 +44,15 @@ If your zip uses a different folder name than `val2`, either rename it or overri
 
 ## Environment
 
-Use Python 3.10+ and `uv`:
+Python 3.10+. Install the project and its dependencies (declared in
+`pyproject.toml`):
 
 ```bash
-uv sync
+pip install -e .
 ```
 
-Run training and evaluation from the **`src/`** directory so Hydra finds `configs/`:
-
-```bash
-cd src
-```
-
-Or from the repo root:
+Run from the repo root (Hydra resolves `configs/` via `config_path="configs"`,
+so `cd src` is optional):
 
 ```bash
 python src/train.py experiment=vjepa2_l_256_probe
